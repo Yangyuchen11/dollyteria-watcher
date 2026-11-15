@@ -52,7 +52,7 @@
   },
   "watches": [
     {
-      "auto_order": false,
+      "auto_order": true,
       "enabled": true,
       "exclude_keywords": [],
       "id": "w_1793015639467",
@@ -64,10 +64,11 @@
       "max_price": 40000,
       "min_price": 20000,
       "name": "幼SD のの",
+      "priority": false,
       "search_mode": "new_stream"
     },
     {
-      "auto_order": false,
+      "auto_order": true,
       "enabled": true,
       "exclude_keywords": [
         "U-25-12-24"
@@ -81,6 +82,7 @@
       "max_price": 220000,
       "min_price": 125000,
       "name": "SD女の子/シャルロッテ",
+      "priority": false,
       "search_mode": "new_stream"
     },
     {
@@ -96,6 +98,7 @@
       "max_price": 100000,
       "min_price": 0,
       "name": "SDGIRL/アナイス",
+      "priority": false,
       "search_mode": "new_stream"
     },
     {
@@ -112,55 +115,59 @@
       "max_price": 0,
       "min_price": 0,
       "name": "こまめ",
+      "priority": false,
       "search_mode": "new_stream"
     },
     {
-      "auto_order": false,
-      "enabled": true,
-      "exclude_keywords": [],
       "id": "w_1793015791890",
+      "name": "Elizabeth",
       "keywords": [
         "SD13",
         "Elizabeth"
       ],
+      "exclude_keywords": [],
+      "min_price": 50000,
+      "max_price": 120000,
+      "search_mode": "new_stream",
       "match_mode": "all",
-      "max_price": 100000,
-      "min_price": 0,
-      "name": "Elizabeth",
-      "search_mode": "new_stream"
+      "auto_order": true,
+      "priority": false,
+      "enabled": true
     },
     {
-      "auto_order": false,
-      "enabled": true,
-      "exclude_keywords": [],
       "id": "w_1793015810592",
+      "name": "ねこひげ工房",
       "keywords": [
         "ねこひげ工房",
         "18mm"
       ],
-      "match_mode": "all",
-      "max_price": 5000,
+      "exclude_keywords": [],
       "min_price": 0,
-      "name": "ねこひげ工房",
-      "search_mode": "new_stream"
+      "max_price": 6000,
+      "search_mode": "new_stream",
+      "match_mode": "all",
+      "auto_order": true,
+      "priority": false,
+      "enabled": true
     },
     {
-      "auto_order": false,
-      "enabled": true,
-      "exclude_keywords": [],
       "id": "w_1793015827235",
+      "name": "ねこひげ工房",
       "keywords": [
         "ねこひげ工房",
         "16mm"
       ],
-      "match_mode": "all",
-      "max_price": 3500,
+      "exclude_keywords": [],
       "min_price": 0,
-      "name": "ねこひげ工房",
-      "search_mode": "new_stream"
+      "max_price": 4500,
+      "search_mode": "new_stream",
+      "match_mode": "all",
+      "auto_order": true,
+      "priority": false,
+      "enabled": true
     },
     {
-      "auto_order": false,
+      "auto_order": true,
       "enabled": true,
       "exclude_keywords": [],
       "id": "w_1793015842252",
@@ -172,6 +179,7 @@
       "max_price": 0,
       "min_price": 0,
       "name": "DearSDティアラ",
+      "priority": false,
       "search_mode": "new_stream"
     },
     {
@@ -186,22 +194,39 @@
       "max_price": 0,
       "min_price": 0,
       "name": "DearSD汎用",
+      "priority": false,
       "search_mode": "new_stream"
     },
     {
-      "auto_order": false,
-      "enabled": true,
-      "exclude_keywords": [],
-      "id": "w_1794389020099",
+      "id": "w_1794743257467",
+      "name": "紫の上",
       "keywords": [
-        "ＳＤ女の子/のの",
-        "U-26-11-11"
+        "SD女の子",
+        "紫の上"
       ],
+      "exclude_keywords": [],
+      "min_price": 100000,
+      "max_price": 240000,
+      "search_mode": "new_stream",
       "match_mode": "all",
-      "max_price": 0,
-      "min_price": 0,
-      "name": "ＳＤ女の子/のの",
-      "search_mode": "new_stream"
+      "auto_order": true,
+      "priority": false,
+      "enabled": true
+    },
+    {
+      "id": "w_1794743276359",
+      "name": "SDM/ナナ",
+      "keywords": [
+        "SDM/ナナ"
+      ],
+      "exclude_keywords": [],
+      "min_price": 45000,
+      "max_price": 65000,
+      "search_mode": "new_stream",
+      "match_mode": "all",
+      "auto_order": true,
+      "priority": false,
+      "enabled": true
     }
   ],
   "web_password": ""

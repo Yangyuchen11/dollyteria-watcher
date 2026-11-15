@@ -255,17 +255,29 @@ class RecaptchaTokenProvider:
 
     @staticmethod
     def _get_configured_proxy() -> Optional[str]:
-        """读取系统或 config.json 中配置的代理 (支持 auto_order.proxy 或全局 proxy，规避云厂商数据中心 IP 被 Google v3 扣分)"""
-        try:
-            cfg_path = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "config.json"))
-            if os.path.exists(cfg_path):
+        """读取系统或 config.json 中配置的代理 (优先遵循 CONFIG_PATH / DATA_DIR，支持 auto_order.proxy 或全局 proxy)"""
+        candidates = []
+        env_cfg = os.environ.get("CONFIG_PATH", "").strip()
+        if env_cfg:
+            candidates.append(os.path.abspath(env_cfg))
+        data_dir = os.environ.get("DATA_DIR", "").strip()
+        if data_dir:
+            candidates.append(os.path.abspath(os.path.join(data_dir, "config.json")))
+        candidates.append(os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "config.json")))
+
+        seen = set()
+        for cfg_path in candidates:
+            if cfg_path in seen or not os.path.exists(cfg_path):
+                continue
+            seen.add(cfg_path)
+            try:
                 with open(cfg_path, "r", encoding="utf-8") as f:
                     cdata = json.load(f)
                     p = (cdata.get("auto_order", {}).get("proxy") or cdata.get("proxy") or "").strip()
                     if p:
                         return p
-        except Exception:
-            pass
+            except Exception:
+                pass
         return None
 
     _GOOGLE_COOKIE_DOMAIN_SUFFIXES = ("google.com", "google.co.jp", "youtube.com")
@@ -531,7 +543,7 @@ class RecaptchaTokenProvider:
 
     @staticmethod
     def _build_stealth_js() -> str:
-        """构建跨平台一致的反自动化指纹对抗脚本（按系统区分 WebGL 显卡特征并保护原生 PluginArray）"""
+        """构建最小侵入的跨平台反自动化指纹兼容脚本（仅在原生环境缺失或软件渲染时按需兜底，避免高危硬覆写被 BotGuard 识别）"""
         return """
         (() => {
             try {
@@ -564,59 +576,40 @@ class RecaptchaTokenProvider:
                     Object.defineProperty(navigator, 'plugins', { get: () => fakePlugins, configurable: true });
                 }
 
-                // 3. 补齐 Chrome 专属运行时与性能指标 API (Google BotGuard 关键侦测项)
-                if (!window.chrome) { window.chrome = {}; }
-                window.chrome.runtime = window.chrome.runtime || {
-                    connect: function() {},
-                    sendMessage: function() {},
-                    onMessage: { addListener: function() {} }
-                };
-                window.chrome.loadTimes = window.chrome.loadTimes || function() {
-                    return {
-                        commitLoadTime: Date.now() / 1000 - 0.5,
-                        connectionInfo: 'http/1.1',
-                        finishDocumentLoadTime: Date.now() / 1000 - 0.2,
-                        finishLoadTime: Date.now() / 1000 - 0.1,
-                        firstPaintAfterLoadTime: 0,
-                        firstPaintTime: Date.now() / 1000 - 0.3,
-                        navigationType: 'Other',
-                        npnNegotiatedProtocol: 'unknown',
-                        requestTime: Date.now() / 1000 - 1.0,
-                        startLoadTime: Date.now() / 1000 - 0.9,
-                        wasAlternateProtocolAvailable: false,
-                        wasFetchedViaSpdy: false,
-                        wasNpnNegotiated: false
-                    };
-                };
-                window.chrome.csi = window.chrome.csi || function() {
-                    return {
-                        startE: Date.now() - 1000,
-                        onloadT: Date.now() - 200,
-                        pageT: 800,
-                        tran: 15
-                    };
-                };
+                // 3. 仅在窗口确被判定为 hidden 或语言缺失时按需修正，避免在健康实例上挂多余 defineProperty 钩子
+                if (!navigator.language) {
+                    Object.defineProperty(navigator, 'language', { get: () => 'ja-JP', configurable: true });
+                }
+                if (!Array.isArray(navigator.languages) || navigator.languages.length === 0) {
+                    Object.defineProperty(navigator, 'languages', { get: () => ['ja-JP', 'ja', 'en-US', 'en'], configurable: true });
+                }
+                if (document.hidden === true || document.visibilityState !== 'visible') {
+                    Object.defineProperty(document, 'hidden', { get: () => false, configurable: true });
+                    Object.defineProperty(document, 'visibilityState', { get: () => 'visible', configurable: true });
+                    Object.defineProperty(document, 'webkitVisibilityState', { get: () => 'visible', configurable: true });
+                }
 
-                // 4. 语言与可见性伪装 (强制 visible，杜绝多标签在后台被判定为 hidden 降分)
-                Object.defineProperty(navigator, 'languages', { get: () => ['ja-JP', 'ja', 'en-US', 'en'], configurable: true });
-                Object.defineProperty(navigator, 'language', { get: () => 'ja-JP', configurable: true });
-                Object.defineProperty(document, 'hidden', { get: () => false, configurable: true });
-                Object.defineProperty(document, 'visibilityState', { get: () => 'visible', configurable: true });
-                Object.defineProperty(document, 'webkitVisibilityState', { get: () => 'visible', configurable: true });
-
-                // 5. 按操作系统匹配的 WebGL 显卡特征 (Windows 用 Direct3D11，Linux 用 OpenGL/Mesa，避免 Linux+D3D11 自相矛盾)
+                // 4. 仅当 WebGL 暴露出容器软件渲染特征（SwiftShader / llvmpipe）时替换为与系统一致的硬件显卡描述，保留真实 GPU 原值
                 const isWin = /win/i.test(navigator.platform || navigator.userAgent || '');
                 const spoofVendor = isWin ? 'Google Inc. (NVIDIA)' : 'Google Inc. (Intel)';
                 const spoofRenderer = isWin
                     ? 'ANGLE (NVIDIA, NVIDIA GeForce GTX 1660 SUPER Direct3D11 vs_5_0 ps_5_0, D3D11)'
                     : 'ANGLE (Intel, Mesa Intel(R) UHD Graphics 630 (CFL GT2), OpenGL 4.6)';
+                const swPattern = /swiftshader|llvmpipe|softpipe|subzero|mesa offscreen/i;
                 const patchWebGL = (proto) => {
                     if (!proto || !proto.getParameter || proto.getParameter.__dollyPatched) return;
                     const origGetParam = proto.getParameter;
                     const wrapped = function(param) {
-                        if (param === 37445) return spoofVendor;
-                        if (param === 37446) return spoofRenderer;
-                        return origGetParam.apply(this, arguments);
+                        const raw = origGetParam.apply(this, arguments);
+                        if (param === 37445) {
+                            if (!raw || swPattern.test(String(raw))) return spoofVendor;
+                            return raw;
+                        }
+                        if (param === 37446) {
+                            if (!raw || swPattern.test(String(raw))) return spoofRenderer;
+                            return raw;
+                        }
+                        return raw;
                     };
                     wrapped.__dollyPatched = true;
                     proto.getParameter = wrapped;
@@ -624,7 +617,7 @@ class RecaptchaTokenProvider:
                 if (window.WebGLRenderingContext) patchWebGL(WebGLRenderingContext.prototype);
                 if (window.WebGL2RenderingContext) patchWebGL(WebGL2RenderingContext.prototype);
 
-                // 6. 音频上下文通道修正 (修正 Linux 无声卡容器下 maxChannelCount=0 特征)
+                // 5. 音频上下文通道修正 (修正 Linux 无声卡容器下 maxChannelCount=0 特征)
                 if (window.AudioContext || window.webkitAudioContext) {
                     const AC = window.AudioContext || window.webkitAudioContext;
                     const origDestDesc = Object.getOwnPropertyDescriptor(AC.prototype, 'destination');
@@ -646,6 +639,18 @@ class RecaptchaTokenProvider:
             } catch (e) {}
         })();
         """
+
+    @staticmethod
+    def _dispatch_human_mouse_move(cdp: _SimpleCDPClient, points: List[Tuple[int, int]], delay_range: Tuple[float, float] = (0.012, 0.028)):
+        """分步注入带微小时间梯度的光标移动事件，避免 0ms 瞬移坐标被 BotGuard 识别"""
+        for idx, (mx, my) in enumerate(points):
+            if idx > 0:
+                time.sleep(random.uniform(*delay_range))
+            cdp.call("Input.dispatchMouseEvent", {
+                "type": "mouseMoved",
+                "x": int(mx),
+                "y": int(my),
+            })
 
     def _prepare_slot(
         self,
@@ -772,12 +777,13 @@ class RecaptchaTokenProvider:
                             cdp.call("Emulation.setFocusEmulationEnabled", {"enabled": True})
                         except Exception:
                             pass
-                        for base_x, base_y in [(140, 220), (210, 260), (295, 235), (350, 195)]:
-                            cdp.call("Input.dispatchMouseEvent", {
-                                "type": "mouseMoved",
-                                "x": base_x + random.randint(-25, 25),
-                                "y": base_y + random.randint(-20, 20),
-                            })
+                        self._dispatch_human_mouse_move(
+                            cdp,
+                            [
+                                (base_x + random.randint(-25, 25), base_y + random.randint(-20, 20))
+                                for base_x, base_y in [(140, 220), (210, 260), (295, 235), (350, 195)]
+                            ],
+                        )
 
                     warmup_expr = (
                         f"new Promise((resolve) => {{"
@@ -802,12 +808,13 @@ class RecaptchaTokenProvider:
                         slot.is_warmed = True
 
                     # 热身握手完成后再预埋两段平滑光标事件，供正式下单签发时直接打包高熵行为信号
-                    for base_x, base_y in [(310, 240), (245, 275)]:
-                        cdp.call("Input.dispatchMouseEvent", {
-                            "type": "mouseMoved",
-                            "x": base_x + random.randint(-25, 25),
-                            "y": base_y + random.randint(-20, 20),
-                        })
+                    self._dispatch_human_mouse_move(
+                        cdp,
+                        [
+                            (base_x + random.randint(-25, 25), base_y + random.randint(-20, 20))
+                            for base_x, base_y in [(310, 240), (245, 275)]
+                        ],
+                    )
                 except Exception:
                     slot.is_warmed = False
 
@@ -1095,11 +1102,17 @@ class RecaptchaTokenProvider:
                     cdp.call("Emulation.setFocusEmulationEnabled", {"enabled": True})
                 except Exception:
                     pass
-                # 模拟真实人类平滑光标轨迹 (产生 isTrusted: true 原生输入事件，向 Google BotGuard 注入高熵交互信号)
+                # 模拟真实人类平滑光标轨迹 (带真实时间梯度，向 Google BotGuard 注入高熵交互信号)
                 try:
-                    cdp.call("Input.dispatchMouseEvent", {"type": "mouseMoved", "x": 180, "y": 260})
-                    cdp.call("Input.dispatchMouseEvent", {"type": "mouseMoved", "x": 265, "y": 245})
-                    cdp.call("Input.dispatchMouseEvent", {"type": "mouseMoved", "x": 320, "y": 210})
+                    self._dispatch_human_mouse_move(
+                        cdp,
+                        [
+                            (180 + random.randint(-15, 15), 260 + random.randint(-15, 15)),
+                            (265 + random.randint(-15, 15), 245 + random.randint(-15, 15)),
+                            (320 + random.randint(-15, 15), 210 + random.randint(-15, 15)),
+                        ],
+                        delay_range=(0.010, 0.022),
+                    )
                 except Exception:
                     pass
 
@@ -1928,13 +1941,12 @@ class RecaptchaTokenProvider:
         def _loop():
             self._ensure_browser_and_pool_ready(sitekey)
             while True:
-                time.sleep(25)
+                time.sleep(60)
                 try:
                     self._ensure_browser_and_pool_ready(self._sitekey)
                     now = time.time()
                     broken_slots = []
                     oldest_aged_slot = None
-                    healthy_idle_slots = []
                     with self._lock:
                         for s in self._slots:
                             if s.in_use or s.is_preparing:
@@ -1942,12 +1954,11 @@ class RecaptchaTokenProvider:
                             if not s.is_fresh:
                                 s.is_preparing = True
                                 broken_slots.append(s)
-                            elif (now - s.prepared_at) > 3600:
-                                # 超过 1 小时（3600s）的槽位采用错峰滚动刷新（降低日常空跑对 Google 的 pageview 噪声；临战前由 ensure_prewarm_healthy 兜底刷鲜）
+                            elif (now - s.prepared_at) > 21600:
+                                # 空闲期最长 6 小时（21600s）才滚动刷新一次最老槽位，避免日常 24h 空跑刷 pageview 噪声与机械鼠动降权；
+                                # 临战前由 ensure_prewarm_healthy(max_age_sec=150~180) 精准刷新并轻互动
                                 if oldest_aged_slot is None or s.prepared_at < oldest_aged_slot.prepared_at:
                                     oldest_aged_slot = s
-                            else:
-                                healthy_idle_slots.append(s)
                         if oldest_aged_slot is not None:
                             oldest_aged_slot.is_preparing = True
 
@@ -1969,12 +1980,6 @@ class RecaptchaTokenProvider:
                                         oldest_aged_slot.last_failed = False
                         finally:
                             oldest_aged_slot.is_preparing = False
-
-                    for s in healthy_idle_slots:
-                        if not s.in_use and not s.is_preparing and (time.time() - getattr(s, "last_touch_at", 0)) > 25:
-                            with s.lock:
-                                if not s.in_use and s.is_fresh:
-                                    self._touch_slot_keepalive(s)
                 except Exception:
                     pass
 

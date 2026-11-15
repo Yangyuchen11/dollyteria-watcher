@@ -130,9 +130,12 @@ class TestGoogleCookieSync(unittest.TestCase):
         js = RecaptchaTokenProvider._build_stealth_js()
         self.assertIn("Direct3D11", js)
         self.assertIn("OpenGL 4.6", js)
+        self.assertIn("swiftshader", js)
         self.assertIn("PluginArray", js)
         self.assertIn("__dollyStealthReady", js)
         self.assertIn("__dollyPatched", js)
+        self.assertNotIn("loadTimes", js)
+        self.assertNotIn("http/1.1", js)
 
     def test_flask_cookie_endpoints_auth_and_routing(self):
         mock_monitor = MagicMock()
@@ -214,6 +217,16 @@ class TestGoogleCookieSync(unittest.TestCase):
             provider._ensure_browser_and_pool_ready.assert_called_once_with("test-sitekey")
             for p in (config_file, state_file, db_file):
                 self.assertTrue(os.path.exists(p), f"Sibling file {p} should never be deleted")
+
+    def test_get_configured_proxy_respects_data_dir(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            cfg_file = os.path.join(tmpdir, "config.json")
+            with open(cfg_file, "w", encoding="utf-8") as f:
+                json.dump({"auto_order": {"proxy": "socks5://127.0.0.1:10808"}}, f)
+
+            with patch.dict(os.environ, {"DATA_DIR": tmpdir}, clear=False):
+                os.environ.pop("CONFIG_PATH", None)
+                self.assertEqual(RecaptchaTokenProvider._get_configured_proxy(), "socks5://127.0.0.1:10808")
 
 
 if __name__ == "__main__":

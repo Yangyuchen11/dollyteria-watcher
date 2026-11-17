@@ -133,6 +133,7 @@ class TriProbeBurstEngine:
         self._drop_detected_time = 0.0
         self._first_page_broken = False
         self._page1_cascade_ready = False
+        self._sniper_matched_in_burst = False
         self.baseline_seen_ids: Set[str] = set()
         self._yield_log_times: Dict[str, float] = {}
         # 持久复用的独立探针连接池 (支持在爆发前 -3s 预建连，开抢瞬间 0 握手直发)
@@ -183,12 +184,13 @@ class TriProbeBurstEngine:
             return False
         return pid in self.baseline_seen_ids
 
-    def notify_drop_detected(self):
-        """通知引擎检测到官网上新发生，驱动探针C顺延深挖"""
+    def notify_drop_detected(self, from_new_page1: bool = False):
+        """通知引擎检测到官网上新发生；仅当确认来自 /new 第 1 页突破时才置位破墙与级联跃迁标志"""
         self._drop_active = True
         self._drop_detected_time = time.time()
-        self._first_page_broken = True
-        self._page1_cascade_ready = True
+        if from_new_page1:
+            self._first_page_broken = True
+            self._page1_cascade_ready = True
 
     def start(self, duration_sec: float = 180):
         if self.running:
@@ -202,6 +204,7 @@ class TriProbeBurstEngine:
         self.burst_end_time = now_ts + duration_sec
         self._first_page_broken = False
         self._page1_cascade_ready = False
+        self._sniper_matched_in_burst = False
         timeout_sec = float(self.monitor.config.get("schedule", {}).get("burst_probe_timeout_sec", 2.0))
 
         # 锁定爆发启动前的历史老商品基准快照 (用于精准判断大上新翻页何时见底)
@@ -241,12 +244,12 @@ class TriProbeBurstEngine:
         self._threads.clear()
         logger.info("✅ [四路协同探测] 探针 A/B/C/D 已全部安全退出。")
 
-    def _yield_if_checkout_active(self, probe_name: str, initial_yield_sec: float = 2.0, throttle_sleep_sec: float = 0.55) -> bool:
+    def _yield_if_checkout_active(self, probe_name: str, initial_yield_sec: float = 3.5, throttle_sleep_sec: float = 1.5) -> bool:
         """
         当有商品正在执行自动下单/结算冲刺时，采用「短避让 + 轻降频」策略：
-        - 冲刺起步前 initial_yield_sec (默认 2.0s) 内短暂暂停，把同 IP 连接配额与带宽全力让给加购与确认页提交；
-        - 若结算重试超过该窗口仍在继续，切换为轻降频护航 (每次微休眠 throttle_sleep_sec)，
-          既不长时间挤占结算带宽，也避免探针 B/D 休眠 25 秒漏掉同批后续上新。
+        - 冲刺起步前 initial_yield_sec (默认 3.5s) 内短暂暂停，把同 IP 连接配额与带宽全力让给加购与确认页提交；
+        - 若结算重试超过该窗口仍在继续，切换为降频护航 (每次微休眠 throttle_sleep_sec)，
+          既不长时间挤占结算带宽，也避免探针 B/D 休眠过久漏掉同批后续上新。
         返回 True 表示收到停止信号应当退出循环。
         """
         if not AutoOrderHook.is_checkout_active():
@@ -285,7 +288,8 @@ class TriProbeBurstEngine:
         - 爆发启动前 12 秒且尚未有任何探针破墙 (_first_page_broken=False) 时：
           自动降载为 30件/页 轻装协防突围，避免 100件/页 重查询卡死数据库或挤占同 IP 并发配额；
         - 一旦任意探针破墙或超过 12 秒：
-          立即恢复 100件/页 全量保底覆盖，循环翻页至第 20 页或看到老商品为止。
+          立即恢复 100件/页 全量保底覆盖，循环翻页至第 20 页或看到老商品为止；
+          翻页途中遇 503/超时保留断点原地重试，避免无谓重抓第 1 页。
         """
         session_a = self.session_a
         session_a.headers.update(self.monitor.scraper.session.headers)
@@ -295,17 +299,19 @@ class TriProbeBurstEngine:
         max_a_pages = max(5, min(max_a_pages, 25))
 
         fail_streak_a = 0
+        resume_page = 1
+        a_page_retries = 0
         while not self._stop_event.is_set() and time.time() < self.burst_end_time:
             # 当有结算任务冲刺时，探针 A 短避让后降频轻护航，确保第 2 件新商品不漏检
-            if self._yield_if_checkout_active("探针A", initial_yield_sec=1.5, throttle_sleep_sec=0.85):
+            if self._yield_if_checkout_active("探针A", initial_yield_sec=3.5, throttle_sleep_sec=1.8):
                 break
             t0 = time.time()
             had_error_a = False
             try:
-                for page in range(1, max_a_pages + 1):
+                for page in range(resume_page, max_a_pages + 1):
                     if self._stop_event.is_set() or time.time() >= self.burst_end_time:
                         break
-                    if page > 1 and self._yield_if_checkout_active("探针A", initial_yield_sec=1.0, throttle_sleep_sec=0.6):
+                    if page > 1 and self._yield_if_checkout_active("探针A", initial_yield_sec=3.5, throttle_sleep_sec=1.5):
                         break
 
                     # 前 12 秒尚未破墙时，第 1 页使用 30 件轻装模式协助快速破墙
@@ -320,36 +326,61 @@ class TriProbeBurstEngine:
                     )
                     if not items:
                         logger.debug(f"⚠️ [探针A] 第 {page} 页未能获取数据 (503/超时)，中断本轮下翻")
+                        if page > 1 and a_page_retries < 2:
+                            a_page_retries += 1
+                            resume_page = page
+                            logger.warning(
+                                f"⚠️ [探针A-全量保底] 第 {page} 页请求遇繁忙/超时，保留断点原地快速重试 (第 {a_page_retries}/2 次)..."
+                            )
+                        elif page > 1:
+                            logger.info(f"⚠️ [探针A-翻页中断] 第 {page} 页重试耗尽，探针A安全重置回第 1 页。")
+                            resume_page = 1
+                            a_page_retries = 0
+                        else:
+                            resume_page = 1
+                            a_page_retries = 0
                         had_error_a = True
                         break
 
-                    if page == 1:
+                    a_page_retries = 0
+                    # 判断是否看到老商品或触底
+                    has_old = any(self.is_old_item(it) for it in items) if self.baseline_seen_ids else False
+                    is_all_old = all(self.is_old_item(it) for it in items) if self.baseline_seen_ids else False
+
+                    if page == 1 and not (self.baseline_seen_ids and is_all_old):
                         self._first_page_broken = True
 
                     logger.info(f"✅ [探针A-第{page}页] 抓取成功: 获取 {len(items)} 条商品")
                     matches = self.monitor.process_stream_items(items, source_tag=f"探针A-第{page}页", is_burst=True)
 
-                    # 判断是否看到老商品或触底
-                    has_old = any(self.is_old_item(it) for it in items) if self.baseline_seen_ids else False
-                    is_all_old = all(self.is_old_item(it) for it in items) if self.baseline_seen_ids else False
-
                     if page == 1 and page_num_size == 30:
                         if (matches or self._drop_active or (self.baseline_seen_ids and not is_all_old)) and not is_all_old and len(items) >= 30:
                             self._page1_cascade_ready = True
-                        # 轻装破墙拿到前 30 件后，下一轮立即切回 100 件/页拉取完整列表
+                            self._first_page_broken = True
+                        # 轻装破墙拿到前 30 件后，下一轮从第 1 页重新评估（破墙后即切回 100 件/页全量拉取）
+                        resume_page = 1
                         break
 
                     if has_old:
                         logger.info(f"🏁 [探针A-触达老商品] 第 {page} 页已检测到历史在库老商品，本轮上新流扫描接驳完毕，停止继续翻页。")
+                        resume_page = 1
                         break
 
                     if len(items) < page_num_size:
                         logger.info(f"🏁 [探针A-触底] 第 {page} 页商品数不足 {page_num_size} 件 ({len(items)} 件)，已触底全部上新。")
+                        resume_page = 1
                         break
+
+                    if page >= max_a_pages:
+                        resume_page = 1
+                    else:
+                        resume_page = page + 1
 
             except Exception as e:
                 logger.debug(f"⚠️ [探针A] 请求异常: {e}")
                 had_error_a = True
+                resume_page = 1
+                a_page_retries = 0
 
             if had_error_a:
                 fail_streak_a += 1
@@ -375,7 +406,7 @@ class TriProbeBurstEngine:
 
         fail_streak_b = 0
         while not self._stop_event.is_set() and time.time() < self.burst_end_time:
-            if self._yield_if_checkout_active("探针B"):
+            if self._yield_if_checkout_active("探针B", initial_yield_sec=3.5, throttle_sleep_sec=1.5):
                 break
             t0 = time.time()
             had_error_b = False
@@ -386,10 +417,11 @@ class TriProbeBurstEngine:
                     timeout=timeout_sec, session=session_b, max_retries=0
                 )
                 if items:
-                    self._first_page_broken = True
+                    is_all_old = all(self.is_old_item(it) for it in items) if self.baseline_seen_ids else False
+                    if not (self.baseline_seen_ids and is_all_old):
+                        self._first_page_broken = True
                     logger.info(f"✅ [探针B-死守前30] 第 1 页抓取成功: 获取 {len(items)} 条商品")
                     matches = self.monitor.process_stream_items(items, source_tag="探针B-30件", is_burst=True)
-                    is_all_old = all(self.is_old_item(it) for it in items) if self.baseline_seen_ids else False
                     is_drop_active = self._drop_active and (time.time() - self._drop_detected_time < 45.0)
                     if (matches or is_drop_active or (self.baseline_seen_ids and not is_all_old)) and not is_all_old and len(items) >= 30:
                         self._page1_cascade_ready = True
@@ -445,8 +477,9 @@ class TriProbeBurstEngine:
                 c_retry_count = 0
                 logger.info("🚀 [探针C-联动跃迁] 探针A/B已突破第 1 页并确认上新流，探针C免翻第 1 页直接跃迁拉取第 2 页 (31~60件)...")
 
-            # 若探针 C 正处于顺延深挖阶段 (current_page > 1)，允许其先把本轮上新流第 2/3 页扫完以防漏掉同批第 2 件商品；回到第 1 页后再短避让
-            if current_page == 1 and self._yield_if_checkout_active("探针C", initial_yield_sec=2.0, throttle_sleep_sec=0.55):
+            # 冲刺结算期间无论处于第 1 页还是顺延翻页，均执行短避让/降频护航以保障同 IP 结算带宽
+            c_throttle = 1.5 if current_page == 1 else 1.2
+            if self._yield_if_checkout_active("探针C", initial_yield_sec=3.5, throttle_sleep_sec=c_throttle):
                 break
             t0 = time.time()
             had_error_c = False
@@ -465,7 +498,8 @@ class TriProbeBurstEngine:
                 )
 
                 if items:
-                    if current_page == 1:
+                    is_all_old = all(self.is_old_item(it) for it in items) if self.baseline_seen_ids else False
+                    if current_page == 1 and not (self.baseline_seen_ids and is_all_old):
                         self._first_page_broken = True
                     c_retry_count = 0
                     tag = "探针C-第1页(1~30件)" if current_page == 1 else f"探针C-第{current_page}页({item_start}~{item_end}件)"
@@ -476,7 +510,6 @@ class TriProbeBurstEngine:
                     is_drop_active = self._drop_active and (time.time() - self._drop_detected_time < 45.0)
 
                     if current_page == 1:
-                        is_all_old = all(self.is_old_item(it) for it in items) if self.baseline_seen_ids else False
                         should_cascade = (matches or is_drop_active or (self.baseline_seen_ids and not is_all_old)) and not is_all_old
                         if should_cascade and len(items) >= 30:
                             logger.info(f"🔄 [探针C-顺延启动] 第 1 页已确认上新流，探针C立即顺延向后拉取第 2 页 (31~60件)...")
@@ -559,7 +592,7 @@ class TriProbeBurstEngine:
                     break
                 continue
 
-            if self._yield_if_checkout_active("探针D", initial_yield_sec=2.0, throttle_sleep_sec=0.55):
+            if self._yield_if_checkout_active("探针D", initial_yield_sec=3.5, throttle_sleep_sec=1.6):
                 break
 
             keywords = [k.strip() for k in prio_rule.get("keywords", []) if k.strip()]
@@ -589,7 +622,9 @@ class TriProbeBurstEngine:
                 if items is not None and not self.monitor.scraper.last_fetch_failed:
                     logger.info(f"✅ [探针D-优先狙击] 关键词 [{kw_query}] 抓取成功: 获取 {len(items)} 条候选商品")
                     if items:
-                        self.monitor.process_stream_items(items, source_tag=f"探针D-优先狙击[{rule_name}]", is_burst=True)
+                        d_matches = self.monitor.process_stream_items(items, source_tag=f"探针D-优先狙击[{rule_name}]", is_burst=True)
+                        if d_matches:
+                            self._sniper_matched_in_burst = True
                 else:
                     logger.debug(f"⚠️ [探针D-优先狙击] 关键词 [{kw_query}] 遇繁忙/超时，准备下一轮...")
                     had_error_d = True
@@ -607,7 +642,8 @@ class TriProbeBurstEngine:
             else:
                 fail_streak_d = 0
                 elapsed = time.time() - t0
-                sleep_time = max(0.05, interval - elapsed)
+                effective_interval = max(0.65, interval) if self._sniper_matched_in_burst else interval
+                sleep_time = max(0.05, effective_interval - elapsed)
 
             if self._stop_event.wait(timeout=sleep_time):
                 break
@@ -1140,7 +1176,10 @@ class DollyteriaMonitor:
                 return []
 
             if hasattr(self, "_burst_engine") and self._burst_engine:
-                self._burst_engine.notify_drop_detected()
+                is_new_p1 = ("探针D" not in source_tag) and any(
+                    k in source_tag for k in ("第1页", "第 1 页", "探针B-30件", "探针A-100件")
+                )
+                self._burst_engine.notify_drop_detected(from_new_page1=is_new_p1)
 
             sorted_rules = sorted(active_rules, key=lambda r: (not r.get("priority", False), not r.get("auto_order", False)))
             for it in page_new_items:

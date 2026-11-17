@@ -2,15 +2,32 @@
 三路协同爆发探测引擎单元测试 (Tri-Probe Burst Engine Tests)
 测试分工协同、session 交替错峰探测、超时熔断与跨探针内存排重
 """
+import os
+import shutil
+import tempfile
 import time
 import threading
 import unittest
 from unittest.mock import MagicMock, patch
+import core.monitor as monitor_mod
 from core.monitor import DollyteriaMonitor, TriProbeBurstEngine
 
 
 class TestTriProbeBurstEngine(unittest.TestCase):
     def setUp(self):
+        self.temp_dir = tempfile.mkdtemp(prefix="dollyteria_triprobe_test_")
+        self.config_path = os.path.join(self.temp_dir, "config.json")
+        self.state_path = os.path.join(self.temp_dir, "state.json")
+        self.db_path = os.path.join(self.temp_dir, "archive.db")
+        with open(self.config_path, "w", encoding="utf-8") as f:
+            f.write('{"watches": [], "schedule": {"enabled": true}, "auto_order": {"enabled": true, "dry_run": true}}')
+        self.p_cfg = patch.object(monitor_mod, "CONFIG_PATH", self.config_path)
+        self.p_state = patch.object(monitor_mod, "STATE_PATH", self.state_path)
+        self.p_db = patch.object(monitor_mod, "ARCHIVE_DB_PATH", self.db_path)
+        self.p_cfg.start()
+        self.p_state.start()
+        self.p_db.start()
+
         self.monitor = DollyteriaMonitor()
         self.monitor.config["watches"] = [
             {
@@ -40,6 +57,10 @@ class TestTriProbeBurstEngine(unittest.TestCase):
     def tearDown(self):
         if self.monitor.is_burst_probes_running():
             self.monitor.stop_burst_probes()
+        self.p_cfg.stop()
+        self.p_state.stop()
+        self.p_db.stop()
+        shutil.rmtree(self.temp_dir, ignore_errors=True)
 
     def test_01_probes_lifecycle_start_and_stop(self):
         """测试三路并发探针能够正确启动和安全停止退出"""
@@ -309,6 +330,110 @@ class TestTriProbeBurstEngine(unittest.TestCase):
             "is_in_stock": True,
         }
         self.assertTrue(self.monitor._matches_rule(item_no_space, rule_with_space), "关键词 'Dear SD' 应成功匹配标题 'DearSD/OF:衣装セット'")
+
+    def test_09_worker_a_resumes_page_on_503_instead_of_resetting_to_page1(self):
+        """测试探针 A 在第 2/3 页遭遇 503 时保留断点原地重试，而非直接退回第 1 页"""
+        self.monitor.state["seen_ids"] = ["old_end"]
+        engine = self.monitor._burst_engine
+        engine.baseline_seen_ids = {"old_end"}
+        engine._first_page_broken = True
+        engine._burst_start_time = time.time()
+        engine.burst_end_time = time.time() + 10.0
+        engine._stop_event.clear()
+
+        pages_called = []
+        page_attempts = {}
+
+        def mock_fetch(num=100, page=1, **kwargs):
+            pages_called.append(page)
+            cnt = page_attempts.get(page, 0) + 1
+            page_attempts[page] = cnt
+            if page == 1:
+                return [{"id": f"p1_{i}", "title": f"P1 {i}", "price": 1000, "is_in_stock": True} for i in range(100)]
+            if page == 2:
+                if cnt == 1:
+                    return []  # 首次第 2 页遇到 503
+                return [{"id": f"p2_{i}", "title": f"P2 {i}", "price": 1000, "is_in_stock": True} for i in range(100)]
+            if page == 3:
+                if cnt == 1:
+                    return []  # 首次第 3 页遇到 503
+                engine._stop_event.set()
+                return [{"id": "old_end", "title": "老商品", "price": 1000, "is_in_stock": True}]
+            return []
+
+        self.monitor.scraper.fetch_new_arrivals = mock_fetch
+        engine._worker_a_heavy()
+
+        self.assertEqual(pages_called, [1, 2, 2, 3, 3], "第 2/3 页遇 503 后应原地从断点页继续，不应退回第 1 页")
+
+    def test_10_early_wall_stays_light_on_all_old_items_until_new_arrivals(self):
+        """测试探针 A 在前 12s 仅抓到全老商品时保持 30 件轻装模式，直到出现新商品才破墙切回 100 件"""
+        old_items = [{"id": f"old_{i}", "title": f"Old {i}", "price": 1000, "is_in_stock": True} for i in range(30)]
+        new_items = [{"id": f"new_{i}", "title": f"New {i}", "price": 1000, "is_in_stock": True} for i in range(30)]
+        self.monitor.state["seen_ids"] = [it["id"] for it in old_items]
+
+        engine = self.monitor._burst_engine
+        engine.baseline_seen_ids = set(self.monitor.state["seen_ids"])
+        engine._first_page_broken = False
+        engine._page1_cascade_ready = False
+        engine._burst_start_time = time.time()
+        engine.burst_end_time = time.time() + 10.0
+        engine._stop_event.clear()
+
+        calls = []
+
+        def mock_fetch(num=100, page=1, **kwargs):
+            calls.append((page, num))
+            idx = len(calls)
+            if idx in (1, 2):
+                return old_items
+            if idx == 3:
+                return new_items
+            engine._stop_event.set()
+            return [old_items[0]]
+
+        self.monitor.scraper.fetch_new_arrivals = mock_fetch
+        engine._worker_a_heavy()
+
+        self.assertEqual(calls, [(1, 30), (1, 30), (1, 30), (1, 100)], "抓到全老商品时应保持 30 件轻装，真正刷出新品后才切换 100 件")
+        self.assertTrue(engine._first_page_broken)
+        self.assertTrue(engine._page1_cascade_ready)
+
+    def test_11_probe_d_hit_does_not_falsely_trigger_new_page1_cascade(self):
+        """测试探针 D 搜索命中新品时不会误置位 /new 第 1 页破墙或级联跃迁标志"""
+        self.monitor.config["watches"] = [
+            {
+                "id": "w_prio",
+                "name": "优先狙击",
+                "keywords": ["TargetDoll"],
+                "match_mode": "all",
+                "enabled": True,
+                "priority": True,
+                "auto_order": True,
+            }
+        ]
+        engine = self.monitor._burst_engine
+        engine._first_page_broken = False
+        engine._page1_cascade_ready = False
+        engine._sniper_matched_in_burst = False
+        engine.burst_end_time = time.time() + 10.0
+        engine._stop_event.clear()
+
+        self.monitor._execute_auto_orders_concurrent = MagicMock()
+        self.monitor.notifier.dispatch = MagicMock()
+
+        def mock_search(keyword, num=30, page=1, in_stock_only=True, **kwargs):
+            engine._stop_event.set()
+            return [{"id": "900001", "title": "TargetDoll Special", "price": 50000, "is_in_stock": True}]
+
+        self.monitor.scraper.search_products = mock_search
+        self.monitor.scraper.last_fetch_failed = False
+
+        engine._worker_d_sniper()
+
+        self.assertTrue(engine._sniper_matched_in_burst)
+        self.assertFalse(engine._first_page_broken, "探针 D 搜索命中不应提前解除 /new 第 1 页轻装破墙")
+        self.assertFalse(engine._page1_cascade_ready, "探针 D 搜索命中不应误触发探针 C 跃迁 /new 第 2 页")
 
 
 if __name__ == "__main__":

@@ -1,14 +1,14 @@
 {
   "auto_order": {
+    "username": "yyc285184831@gmail.com",
+    "password": "yyc931121",
     "dry_run": false,
     "enabled": true,
-    "max_retries": 300,
-    "max_workers": 10,
-    "password": "yyc931121",
     "payment_method": "store_pickup",
-    "retry_delay_sec": 0.1,
+    "max_workers": 10,
     "standby_workers": 4,
-    "username": "yyc285184831@gmail.com"
+    "retry_delay_sec": 0.05,
+    "max_retries": 300
   },
   "notifications": {
     "desktop_enabled": true,
@@ -68,22 +68,22 @@
       "search_mode": "new_stream"
     },
     {
-      "auto_order": true,
-      "enabled": true,
-      "exclude_keywords": [
-        "U-25-12-24"
-      ],
       "id": "w_1793015672211",
+      "name": "SD女の子/シャルロッテ",
       "keywords": [
         "SD女の子",
         "シャルロッテ"
       ],
-      "match_mode": "all",
-      "max_price": 220000,
+      "exclude_keywords": [
+        "U-25-12-24"
+      ],
       "min_price": 125000,
-      "name": "SD女の子/シャルロッテ",
+      "max_price": 200000,
+      "search_mode": "new_stream",
+      "match_mode": "all",
+      "auto_order": true,
       "priority": false,
-      "search_mode": "new_stream"
+      "enabled": true
     },
     {
       "auto_order": false,
@@ -119,52 +119,52 @@
       "search_mode": "new_stream"
     },
     {
+      "auto_order": true,
+      "enabled": true,
+      "exclude_keywords": [],
       "id": "w_1793015791890",
-      "name": "Elizabeth",
       "keywords": [
         "SD13",
         "Elizabeth"
       ],
-      "exclude_keywords": [],
-      "min_price": 50000,
-      "max_price": 120000,
-      "search_mode": "new_stream",
       "match_mode": "all",
-      "auto_order": true,
+      "max_price": 120000,
+      "min_price": 50000,
+      "name": "Elizabeth",
       "priority": false,
-      "enabled": true
+      "search_mode": "new_stream"
     },
     {
+      "auto_order": true,
+      "enabled": true,
+      "exclude_keywords": [],
       "id": "w_1793015810592",
-      "name": "ねこひげ工房",
       "keywords": [
         "ねこひげ工房",
         "18mm"
       ],
-      "exclude_keywords": [],
-      "min_price": 0,
-      "max_price": 6000,
-      "search_mode": "new_stream",
       "match_mode": "all",
-      "auto_order": true,
+      "max_price": 6000,
+      "min_price": 0,
+      "name": "ねこひげ工房",
       "priority": false,
-      "enabled": true
+      "search_mode": "new_stream"
     },
     {
+      "auto_order": true,
+      "enabled": true,
+      "exclude_keywords": [],
       "id": "w_1793015827235",
-      "name": "ねこひげ工房",
       "keywords": [
         "ねこひげ工房",
         "16mm"
       ],
-      "exclude_keywords": [],
-      "min_price": 0,
-      "max_price": 4500,
-      "search_mode": "new_stream",
       "match_mode": "all",
-      "auto_order": true,
+      "max_price": 4500,
+      "min_price": 0,
+      "name": "ねこひげ工房",
       "priority": false,
-      "enabled": true
+      "search_mode": "new_stream"
     },
     {
       "auto_order": true,
@@ -198,35 +198,35 @@
       "search_mode": "new_stream"
     },
     {
+      "auto_order": true,
+      "enabled": true,
+      "exclude_keywords": [],
       "id": "w_1794743257467",
-      "name": "紫の上",
       "keywords": [
         "SD女の子",
         "紫の上"
       ],
-      "exclude_keywords": [],
-      "min_price": 100000,
-      "max_price": 240000,
-      "search_mode": "new_stream",
       "match_mode": "all",
-      "auto_order": true,
+      "max_price": 240000,
+      "min_price": 100000,
+      "name": "紫の上",
       "priority": false,
-      "enabled": true
+      "search_mode": "new_stream"
     },
     {
+      "auto_order": true,
+      "enabled": true,
+      "exclude_keywords": [],
       "id": "w_1794743276359",
-      "name": "SDM/ナナ",
       "keywords": [
         "SDM/ナナ"
       ],
-      "exclude_keywords": [],
-      "min_price": 45000,
-      "max_price": 65000,
-      "search_mode": "new_stream",
       "match_mode": "all",
-      "auto_order": true,
+      "max_price": 65000,
+      "min_price": 45000,
+      "name": "SDM/ナナ",
       "priority": false,
-      "enabled": true
+      "search_mode": "new_stream"
     }
   ],
   "web_password": ""

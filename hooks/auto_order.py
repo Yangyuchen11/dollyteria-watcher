@@ -2544,7 +2544,7 @@ class AutoOrderHook:
             #    直接 1 步 POST /cart/shipping 直达 /cart/confirm，跳过 GET /cart/customer 往返；
             #    若服务端跳转未落到确认页（如登录过期或地址页变更），立即清空缓存并回退标准解析流程！
             cached = self._cached_shipping_params
-            if cached:
+            if cached and "cart/shipping" in str(cached.get("action_url") or ""):
                 pay_map = cached.get("pay_options", {})
                 fast_pay_val = pay_map.get(target_method_name, fallback_pay_val)
                 fast_payload = {
@@ -2623,9 +2623,21 @@ class AutoOrderHook:
             soup_ship = BeautifulSoup(text_ship, "html.parser")
 
             # 3. 在配送方式与支付方式表单中选择指定支付方式
-            form = soup_ship.find("form", action=lambda a: a and "cart/shipping" in a) or soup_ship.find("form")
+            #    严格校验表单必须为配送/支付页表单（action 含 cart/shipping 或表单内含 pay_procedure/shipping_method），
+            #    绝不把被踢回 /cart 后的购物车删改表单误当成支付表单提交并污染缓存！
+            form = soup_ship.find("form", action=lambda a: a and "cart/shipping" in a)
             if not form:
-                return False, "未能定位到配送与支付方式选择表单", None
+                for candidate_form in soup_ship.find_all("form"):
+                    if (
+                        candidate_form.find("input", {"name": "pay_procedure"})
+                        or candidate_form.find("select", {"name": "delivery[1][shipping_method]"})
+                    ):
+                        form = candidate_form
+                        break
+            if not form:
+                reason, _ = self._extract_cart_error_reason(text_ship)
+                detail_suffix = f" ({reason})" if reason else ""
+                return False, f"未定位到配送与支付表单，当前页面: {r_ship.url}{detail_suffix}", r_ship
 
             # 提取配送方式 (通常为 佐川急便，value='1')
             shipping_method_val = "1"
@@ -2680,19 +2692,20 @@ class AutoOrderHook:
             }
 
             action_url = form.get("action") or "https://www.dollyteria.com/cart/shipping"
-            # 缓存本次账号确认有效的表单字段，供重试/多单并发/下次下单 1-step 直达
+            # 仅当 action_url 确认为配送/支付提交路径时才写入极速直达缓存，防止缓存被异常页面污染
             pay_options_map.setdefault(target_method_name, chosen_pay_value)
-            cached_info = {
-                "action_url": action_url,
-                "shippingCount": "1",
-                "shipping_list": shipping_list_val,
-                "shipping_method": shipping_method_val,
-                "pay_options": pay_options_map,
-            }
-            self._cached_shipping_params = cached_info
-            if not getattr(self, "_is_standby_worker", False):
-                with self._pool_lock:
-                    self._shared_shipping_params = dict(cached_info)
+            if "cart/shipping" in str(action_url):
+                cached_info = {
+                    "action_url": action_url,
+                    "shippingCount": "1",
+                    "shipping_list": shipping_list_val,
+                    "shipping_method": shipping_method_val,
+                    "pay_options": pay_options_map,
+                }
+                self._cached_shipping_params = cached_info
+                if not getattr(self, "_is_standby_worker", False):
+                    with self._pool_lock:
+                        self._shared_shipping_params = dict(cached_info)
 
             logger.info(f"正在提交【{target_method_name}】结算配置，直达下单前确认页 (/cart/confirm)...")
             r_confirm = self._safe_request("POST", action_url, data=delivery_payload, timeout=12, allow_redirects=True)
@@ -2704,11 +2717,52 @@ class AutoOrderHook:
                 logger.info(f"🏁 [Auto-Order] 成功抵达下单前最终确认页面 (/cart/confirm)！支付方式: {target_method_name}")
                 return True, "已成功抵达下单前确认页面", r_confirm
             else:
-                return False, f"未正确跳转至确认页，当前页面: {r_confirm.url}", r_confirm
+                reason, _ = self._extract_cart_error_reason(confirm_text)
+                detail_suffix = f" ({reason})" if reason else ""
+                return False, f"未正确跳转至确认页，当前页面: {r_confirm.url}{detail_suffix}", r_confirm
 
         except Exception as e:
             logger.error(f"[Auto-Order] 推进结算流程异常: {e}", exc_info=True)
             return False, f"推进结算流程异常: {str(e)}", None
+
+    def _extract_cart_error_reason(self, html_text: str) -> Tuple[str, bool]:
+        """从被踢回 /cart 或异常结算页的 HTML 中提取官网具体提示及是否明确售罄"""
+        if not html_text:
+            return "", False
+        sold_out_markers = [
+            "在庫が不足", "在庫切れ", "売り切れ", "売切", "品切れ", "完売",
+            "sold out", "soldout", "販売期間外", "ご購入いただけません",
+        ]
+        empty_cart_markers = [
+            "カートに商品が入っていません",
+            "カートの中に商品はありません",
+            "ショッピングカートに商品はありません",
+            "カートは空",
+        ]
+        lower_html = html_text.lower()
+        is_sold_out = any(m in html_text or m in lower_html for m in sold_out_markers)
+        is_empty_cart = any(m in html_text for m in empty_cart_markers)
+
+        snippet = ""
+        try:
+            soup = BeautifulSoup(html_text, "html.parser")
+            for sel in (".error", ".err", ".error_msg", ".alert", ".attention", ".cart_error", ".message"):
+                el = soup.select_one(sel)
+                if el:
+                    txt = " ".join(el.get_text(" ", strip=True).split())
+                    if txt:
+                        snippet = txt[:120]
+                        break
+        except Exception:
+            pass
+
+        if is_sold_out:
+            return f"官网提示售罄/库存不足: {snippet}" if snippet else "官网提示售罄/库存不足", True
+        if is_empty_cart:
+            return f"官网提示购物车为空: {snippet}" if snippet else "官网提示购物车为空", False
+        if snippet:
+            return f"官网提示: {snippet}", False
+        return "", False
 
     def parse_confirmation_details(self, resp: requests.Response) -> Dict:
         """从确认页 HTML 中提取详细账单明细与收货信息"""
@@ -2884,9 +2938,20 @@ class AutoOrderHook:
 
             # 3. 推进至结算并选择指定支付方式，直达确认页 (保持购物车状态支持最多 3 轮整链重试)
             ok, msg, confirm_resp = False, "", None
+            confirm_sold_out = False
             for conf_attempt in range(3):
                 ok, msg, confirm_resp = self.proceed_to_confirmation(payment_method=method)
                 if ok and confirm_resp:
+                    break
+                if confirm_resp is not None:
+                    try:
+                        _, confirm_sold_out = self._extract_cart_error_reason(
+                            confirm_resp.content.decode("utf-8", "ignore")
+                        )
+                    except Exception:
+                        confirm_sold_out = False
+                if confirm_sold_out:
+                    logger.info(f"🛑 [Auto-Order] 结算推进确认商品 [{item_id}] 已被抢光售罄，提前结束无谓重试: {msg}")
                     break
                 if conf_attempt < 2:
                     logger.warning(f"⚠️ [Auto-Order] 保持购物车状态重新尝试推进结算流程 (第 {conf_attempt + 1}/2 次): {msg}")
@@ -2897,6 +2962,7 @@ class AutoOrderHook:
                     "success": False,
                     "step": "confirmation_flow",
                     "dry_run": is_dry,
+                    "is_sold_out": confirm_sold_out,
                     "message": f"结算推进失败: {msg}",
                     "steps_log": steps_log,
                     "elapsed_sec": round(time.time() - t0, 2),

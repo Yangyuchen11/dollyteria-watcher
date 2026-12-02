@@ -303,7 +303,7 @@ class TriProbeBurstEngine:
         a_page_retries = 0
         while not self._stop_event.is_set() and time.time() < self.burst_end_time:
             # 当有结算任务冲刺时，探针 A 短避让后降频轻护航，确保第 2 件新商品不漏检
-            if self._yield_if_checkout_active("探针A", initial_yield_sec=3.5, throttle_sleep_sec=1.8):
+            if self._yield_if_checkout_active("探针A", initial_yield_sec=6.0, throttle_sleep_sec=2.0):
                 break
             t0 = time.time()
             had_error_a = False
@@ -311,7 +311,7 @@ class TriProbeBurstEngine:
                 for page in range(resume_page, max_a_pages + 1):
                     if self._stop_event.is_set() or time.time() >= self.burst_end_time:
                         break
-                    if page > 1 and self._yield_if_checkout_active("探针A", initial_yield_sec=3.5, throttle_sleep_sec=1.5):
+                    if page > 1 and self._yield_if_checkout_active("探针A", initial_yield_sec=6.0, throttle_sleep_sec=1.8):
                         break
 
                     # 前 12 秒尚未破墙时，第 1 页使用 30 件轻装模式协助快速破墙
@@ -406,7 +406,7 @@ class TriProbeBurstEngine:
 
         fail_streak_b = 0
         while not self._stop_event.is_set() and time.time() < self.burst_end_time:
-            if self._yield_if_checkout_active("探针B", initial_yield_sec=3.5, throttle_sleep_sec=1.5):
+            if self._yield_if_checkout_active("探针B", initial_yield_sec=6.0, throttle_sleep_sec=1.8):
                 break
             t0 = time.time()
             had_error_b = False
@@ -478,8 +478,8 @@ class TriProbeBurstEngine:
                 logger.info("🚀 [探针C-联动跃迁] 探针A/B已突破第 1 页并确认上新流，探针C免翻第 1 页直接跃迁拉取第 2 页 (31~60件)...")
 
             # 冲刺结算期间无论处于第 1 页还是顺延翻页，均执行短避让/降频护航以保障同 IP 结算带宽
-            c_throttle = 1.5 if current_page == 1 else 1.2
-            if self._yield_if_checkout_active("探针C", initial_yield_sec=3.5, throttle_sleep_sec=c_throttle):
+            c_throttle = 1.8 if current_page == 1 else 1.5
+            if self._yield_if_checkout_active("探针C", initial_yield_sec=6.0, throttle_sleep_sec=c_throttle):
                 break
             t0 = time.time()
             had_error_c = False
@@ -592,7 +592,17 @@ class TriProbeBurstEngine:
                     break
                 continue
 
-            if self._yield_if_checkout_active("探针D", initial_yield_sec=3.5, throttle_sleep_sec=1.6):
+            if self._sniper_matched_in_burst and AutoOrderHook.is_checkout_active():
+                now = time.time()
+                last_log = self._yield_log_times.get("探针D-命中休眠", 0.0)
+                if now - last_log >= 5.0:
+                    self._yield_log_times["探针D-命中休眠"] = now
+                    logger.info("🛡️ [探针D-全力让路] 优先目标已命中且正在结账冲刺，探针D暂停直搜以将全部同IP配额让给下单通道...")
+                if self._stop_event.wait(timeout=0.25):
+                    break
+                continue
+
+            if self._yield_if_checkout_active("探针D", initial_yield_sec=6.0, throttle_sleep_sec=1.8):
                 break
 
             keywords = [k.strip() for k in prio_rule.get("keywords", []) if k.strip()]
@@ -1126,20 +1136,35 @@ class DollyteriaMonitor:
                     return
 
             try:
-                stock_info = self.scraper.check_product_stock(pid)
-                if stock_info.get("is_in_stock"):
-                    logger.info(
-                        f"⚡⚡ [Auto-Order 快速续抢出击] 商品 [{pid}] 经询盘确认官网仍在库！"
-                        f"冷却完毕立即发起第 {attempt_count} 轮抢购流水线..."
-                    )
-                    with self._reorder_lock:
-                        self._pending_reorders.pop(pid, None)
-                    self._execute_auto_orders_concurrent([(item, rule)])
-                else:
+                max_probe_attempts = 4
+                for probe_idx in range(max_probe_attempts):
+                    stock_info = self.scraper.check_product_stock(pid)
+                    if stock_info.get("status") != "ok":
+                        logger.warning(
+                            f"⚠️ [Auto-Order 续抢] 单品询盘核验商品 [{pid}] 遇官网 503/超时 ({probe_idx + 1}/{max_probe_attempts})，"
+                            f"绝不误判售罄，保留在续抢队列中..."
+                        )
+                        if probe_idx < max_probe_attempts - 1:
+                            time.sleep(1.0)
+                            with self._reorder_lock:
+                                if pid not in self._pending_reorders:
+                                    return
+                            continue
+                        return
+                    if stock_info.get("is_in_stock"):
+                        logger.info(
+                            f"⚡⚡ [Auto-Order 快速续抢出击] 商品 [{pid}] 经询盘确认官网仍在库！"
+                            f"冷却完毕立即发起第 {attempt_count} 轮抢购流水线..."
+                        )
+                        with self._reorder_lock:
+                            self._pending_reorders.pop(pid, None)
+                        self._execute_auto_orders_concurrent([(item, rule)])
+                        return
                     logger.info(f"🛑 [Auto-Order 续抢终止] 商品 [{pid}] 经单品询盘确认官网已售罄，自动移出续抢队列。")
                     with self._reorder_lock:
                         self._pending_reorders.pop(pid, None)
                         self._reorder_attempt_counts.pop(pid, None)
+                    return
             except Exception as e:
                 logger.warning(f"[Auto-Order 续抢] 询盘核验商品 [{pid}] 异常: {e}")
 
@@ -1456,7 +1481,9 @@ class DollyteriaMonitor:
                                 self._pending_reorders.pop(re_pid, None)
                             else:
                                 stock_info = self.scraper.check_product_stock(re_pid)
-                                if stock_info.get("is_in_stock"):
+                                if stock_info.get("status") != "ok":
+                                    logger.warning(f"⚠️ [Auto-Order 续抢] 巡检单品询盘 [{re_pid}] 遇繁忙/超时，保留在续抢队列等待下次核验。")
+                                elif stock_info.get("is_in_stock"):
                                     reorder_tasks.append((re_info["item"], re_info["rule"]))
                                     self._pending_reorders.pop(re_pid, None)
                                 else:

@@ -6,6 +6,7 @@ import os
 import re
 import time
 import logging
+import threading
 from typing import List, Dict, Optional, Tuple, Union
 import requests
 from requests.adapters import HTTPAdapter
@@ -38,8 +39,18 @@ class DollyteriaScraper:
     def __init__(self, timeout: int = 15, max_retries: int = 2):
         self.timeout = timeout
         self.max_retries = max_retries
+        self._tls = threading.local()
         self.last_fetch_failed = False
         self.session = self.create_probe_session()
+
+    @property
+    def last_fetch_failed(self) -> bool:
+        """按线程隔离的最近一次抓取失败标志，防止四路探针并发时互相覆盖状态"""
+        return bool(getattr(self._tls, "last_fetch_failed", False))
+
+    @last_fetch_failed.setter
+    def last_fetch_failed(self, value: bool) -> None:
+        self._tls.last_fetch_failed = bool(value)
 
     def create_probe_session(self) -> requests.Session:
         """创建带 Keep-Alive 连接池复用的独立探测 Session"""

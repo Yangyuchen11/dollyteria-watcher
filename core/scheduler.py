@@ -141,8 +141,13 @@ class DollyteriaScheduler:
                         if hasattr(self.monitor, "sync_new_arrivals_to_archive"):
                             def _post_burst_sweep():
                                 try:
+                                    # 错开爆发刚结束时的 503 余波，等待 4 秒后启动扫尾
+                                    for _ in range(16):
+                                        if not self.running:
+                                            return
+                                        time.sleep(0.25)
                                     logger.info("🧹 [大上新扫尾兜底] 爆发期结束，后台自动启动全深度上新流兜底归档与校验...")
-                                    self.monitor.sync_new_arrivals_to_archive(max_pages=20)
+                                    self.monitor.sync_new_arrivals_to_archive(max_pages=20, post_burst_retry=True)
                                 except Exception as e:
                                     logger.warning(f"大上新扫尾归档异常: {e}")
 

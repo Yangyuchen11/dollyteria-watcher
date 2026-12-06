@@ -1995,22 +1995,39 @@ class AutoOrderHook:
     _active_checkouts_lock = threading.Lock()
     _active_checkouts = 0
     _final_stage_checkouts = 0
+    _priority_checkouts = 0
+    _active_item_counts: Dict[str, int] = {}
     _checkout_started_at = 0.0
 
     @classmethod
-    def _begin_active_checkout(cls):
+    def _begin_active_checkout(cls, item_id: str = "", is_priority: bool = False):
         with cls._active_checkouts_lock:
             if cls._active_checkouts == 0:
                 cls._checkout_started_at = time.time()
             cls._active_checkouts += 1
+            if is_priority:
+                cls._priority_checkouts += 1
+            pid = str(item_id or "").strip()
+            if pid:
+                cls._active_item_counts[pid] = cls._active_item_counts.get(pid, 0) + 1
 
     @classmethod
-    def _end_active_checkout(cls):
+    def _end_active_checkout(cls, item_id: str = "", is_priority: bool = False):
         with cls._active_checkouts_lock:
             cls._active_checkouts = max(0, cls._active_checkouts - 1)
+            if is_priority:
+                cls._priority_checkouts = max(0, cls._priority_checkouts - 1)
+            pid = str(item_id or "").strip()
+            if pid and pid in cls._active_item_counts:
+                if cls._active_item_counts[pid] <= 1:
+                    cls._active_item_counts.pop(pid, None)
+                else:
+                    cls._active_item_counts[pid] -= 1
             if cls._active_checkouts == 0:
                 cls._checkout_started_at = 0.0
                 cls._final_stage_checkouts = 0
+                cls._priority_checkouts = 0
+                cls._active_item_counts.clear()
 
     @classmethod
     def _begin_final_checkout_stage(cls):
@@ -2028,6 +2045,21 @@ class AutoOrderHook:
         """检查当前是否有活跃的自动下单/结算任务正在冲刺"""
         with cls._active_checkouts_lock:
             return cls._active_checkouts > 0
+
+    @classmethod
+    def is_priority_checkout_active(cls) -> bool:
+        """检查当前是否有开启「优先规则 (auto_order=True)」的结账任务正在冲刺"""
+        with cls._active_checkouts_lock:
+            return cls._priority_checkouts > 0
+
+    @classmethod
+    def is_item_actively_buying(cls, item_id: str) -> bool:
+        """检查指定商品 ID 是否正在被任意活跃抢购线程结账中"""
+        pid = str(item_id or "").strip()
+        if not pid:
+            return False
+        with cls._active_checkouts_lock:
+            return cls._active_item_counts.get(pid, 0) > 0
 
     @classmethod
     def is_final_checkout_active(cls) -> bool:
@@ -2088,6 +2120,7 @@ class AutoOrderHook:
         self._is_busy = False
         self._is_standby_worker = False
         self._pool_lock = threading.Lock()
+        self._prewarm_exec_lock = threading.Lock()
         self._standby_workers: List['AutoOrderHook'] = []
         # 缓存已解析的结算页表单字段，供二次下单/重试实现 1-step 直达 /cart/confirm
         self._cached_shipping_params: Optional[Dict] = None
@@ -2138,12 +2171,12 @@ class AutoOrderHook:
                 return None
             try:
                 resp = self.session.request(method, url, **kwargs)
-                if abort_event is not None and abort_event.is_set():
-                    return None
                 is_busy = resp.status_code in [429, 502, 503, 504] or any(
                     k in resp.text for k in ["アクセス集中", "大変混み合っております", "回線が混雑", "ただいま混雑"]
                 )
                 if is_busy:
+                    if abort_event is not None and abort_event.is_set():
+                        return None
                     if attempt < retries:
                         logger.warning(f"[Auto-Order] 结算推进 {url} 遇到繁忙 ({resp.status_code}/排队)，正在迅速重试 (第 {attempt + 1}/{retries} 次)...")
                         if abort_event is not None:
@@ -2188,66 +2221,68 @@ class AutoOrderHook:
             return
 
         def _prewarm():
-            added_workers = 0
-            trimmed_workers = 0
-            if force_refresh:
-                try:
-                    self.login()
-                except Exception:
-                    pass
-                # 强制刷新模式：先登录好新一批 Worker，最后原子切换，绝不提前置空池子导致争抢空窗期
-                fresh_workers = []
-                for _ in range(target_count):
-                    w = AutoOrderHook(
-                        username=self.username,
-                        password=self.password,
-                        dry_run=self.dry_run,
-                        payment_method=self.payment_method,
-                        retry_delay=self.retry_delay,
-                        max_retries=self.max_retries,
-                        standby_workers=self.standby_workers_count,
-                    )
-                    w._is_standby_worker = True
-                    ok, _ = w.login()
-                    if ok:
-                        fresh_workers.append(w)
-                        added_workers += 1
-                with self._pool_lock:
-                    trimmed_workers += len(self._standby_workers)
-                    self._standby_workers = fresh_workers
-            else:
-                # 平滑探活增量模式：保留已健康登录的 worker，清理失效会话，仅补齐差额
-                with self._pool_lock:
-                    valid_workers = [w for w in self._standby_workers if getattr(w, "is_logged_in", False)]
-                    trimmed_workers += (len(self._standby_workers) - len(valid_workers))
-                    while len(valid_workers) > target_count:
-                        valid_workers.pop()
-                        trimmed_workers += 1
-                    self._standby_workers = valid_workers
-                for _ in range(target_count):
+            with self._prewarm_exec_lock:
+                effective_target = max(1, self.standby_workers_count if count is None else int(count))
+                added_workers = 0
+                trimmed_workers = 0
+                if force_refresh:
+                    try:
+                        self.login()
+                    except Exception:
+                        pass
+                    # 强制刷新模式：先登录好新一批 Worker，最后原子切换，绝不提前置空池子导致争抢空窗期
+                    fresh_workers = []
+                    for _ in range(effective_target):
+                        w = AutoOrderHook(
+                            username=self.username,
+                            password=self.password,
+                            dry_run=self.dry_run,
+                            payment_method=self.payment_method,
+                            retry_delay=self.retry_delay,
+                            max_retries=self.max_retries,
+                            standby_workers=self.standby_workers_count,
+                        )
+                        w._is_standby_worker = True
+                        ok, _ = w.login()
+                        if ok:
+                            fresh_workers.append(w)
+                            added_workers += 1
                     with self._pool_lock:
-                        if len(self._standby_workers) >= target_count:
-                            break
-                    w = AutoOrderHook(
-                        username=self.username,
-                        password=self.password,
-                        dry_run=self.dry_run,
-                        payment_method=self.payment_method,
-                        retry_delay=self.retry_delay,
-                        max_retries=self.max_retries,
-                        standby_workers=self.standby_workers_count,
-                    )
-                    w._is_standby_worker = True
-                    ok, _ = w.login()
-                    if ok:
+                        trimmed_workers += len(self._standby_workers)
+                        self._standby_workers = fresh_workers
+                else:
+                    # 平滑探活增量模式：保留已健康登录的 worker，清理失效会话，仅补齐差额
+                    with self._pool_lock:
+                        valid_workers = [w for w in self._standby_workers if getattr(w, "is_logged_in", False)]
+                        trimmed_workers += (len(self._standby_workers) - len(valid_workers))
+                        while len(valid_workers) > effective_target:
+                            valid_workers.pop()
+                            trimmed_workers += 1
+                        self._standby_workers = valid_workers
+                    for _ in range(effective_target):
                         with self._pool_lock:
-                            if len(self._standby_workers) < target_count:
-                                self._standby_workers.append(w)
-                                added_workers += 1
-            with self._pool_lock:
-                ready_count = len(self._standby_workers)
-            if ready_count > 0 and (added_workers > 0 or trimmed_workers > 0):
-                logger.info(f"✨ [Auto-Order] 已就绪 {ready_count} 个独立并发抢购备用会话！")
+                            if len(self._standby_workers) >= effective_target:
+                                break
+                        w = AutoOrderHook(
+                            username=self.username,
+                            password=self.password,
+                            dry_run=self.dry_run,
+                            payment_method=self.payment_method,
+                            retry_delay=self.retry_delay,
+                            max_retries=self.max_retries,
+                            standby_workers=self.standby_workers_count,
+                        )
+                        w._is_standby_worker = True
+                        ok, _ = w.login()
+                        if ok:
+                            with self._pool_lock:
+                                if len(self._standby_workers) < effective_target:
+                                    self._standby_workers.append(w)
+                                    added_workers += 1
+                with self._pool_lock:
+                    ready_count = len(self._standby_workers)
+                if ready_count > 0 and (added_workers > 0 or trimmed_workers > 0):
+                    logger.info(f"✨ [Auto-Order] 已就绪 {ready_count} 个独立并发抢购备用会话！")
 
         t = threading.Thread(target=_prewarm, name="WorkerPreloadThread", daemon=True)
         t.start()
@@ -2456,16 +2491,18 @@ class AutoOrderHook:
                 # 1. 检查是否成功进入购物车
                 if r.url and "/cart" in r.url and ("カートの中身" in r_text or "ショッピングカート" in r_text or "レジに進む" in r_text):
                     if item_id in r_text or "買い物を続ける" in r_text or "レジに進む" in r_text:
-                        # 自动剔除购物车中残留的非本单旧商品，避免旧商品售罄或串单阻塞本次结算
+                        # 自动剔除购物车中残留的非本单旧商品，避免旧商品售罄或串单阻塞本次结算（绝不误删并发抢购中的其他商品）
                         try:
                             cart_soup = BeautifulSoup(r_text, "html.parser")
                             for inp in cart_soup.find_all("input", {"type": "submit"}):
                                 rname = inp.get("name", "")
-                                if rname.startswith("cart_remove_") and rname != f"cart_remove_{item_id}":
-                                    self.session.post("https://www.dollyteria.com/cart", data={
-                                        "cart_operation_page": "step_zero_cart",
-                                        rname: "削除"
-                                    }, timeout=5)
+                                if rname.startswith("cart_remove_"):
+                                    other_pid = rname[len("cart_remove_"):]
+                                    if other_pid != item_id and not AutoOrderHook.is_item_actively_buying(other_pid):
+                                        self.session.post("https://www.dollyteria.com/cart", data={
+                                            "cart_operation_page": "step_zero_cart",
+                                            rname: "削除"
+                                        }, timeout=5)
                         except Exception:
                             pass
                         logger.info(f"✅ [Auto-Order] 商品 [{item_id}] 成功加入购物车！(尝试次数: {attempt + 1})")
@@ -2491,13 +2528,22 @@ class AutoOrderHook:
                     k in r_text for k in ["アクセス集中", "大変混み合っております", "回線が混雑", "ただいま混雑"]
                 ))
                 if is_busy:
+                    if abort_event is not None and abort_event.is_set():
+                        return False, "竞速双路已由另一路接管结束", False
                     if attempt < retries:
                         logger.warning(f"⚠️ [Auto-Order] 加购目标商品 [{item_id}] 遇到官网繁忙 ({r.status_code}/排队)，迅速高频重试中 (已尝试 {attempt + 1} 次)...")
-                        time.sleep(delay)
+                        if abort_event is not None:
+                            if abort_event.wait(timeout=delay):
+                                return False, "竞速双路已由另一路接管结束", False
+                        else:
+                            time.sleep(delay)
                         continue
                     else:
                         logger.warning(f"❌ [Auto-Order] 加购商品 [{item_id}] 连续 {retries + 1} 次遇到官网繁忙 (503)，达到最大重试上限")
                         return False, "加购未成功：官网持续繁忙 (503)", False
+
+                if abort_event is not None and abort_event.is_set():
+                    return False, "竞速双路已由另一路接管结束", False
 
                 # 4. 关键防御：若响应停留在商品详情页 (且非 503 繁忙)，精准探查是否因前序请求已成功入车而导致重复加购被弹回
                 # 爆发期 /cart 自身也极易返回 503，因此使用高频快速重试 (_safe_request) 避免单次 503 误判而白白继续重复加购
@@ -2532,16 +2578,18 @@ class AutoOrderHook:
 
                             if has_remove_btn and has_prod_link:
                                 logger.info(f"🎉 [Auto-Order] 100% 精准核验：商品 [{item_id}] 实际上已在购物车中 (前序请求已生效入车)！立即推进结算！")
-                                # 顺带清理购物车中可能存在的其他旧残留商品
+                                # 顺带清理购物车中可能存在的其他旧残留商品（绝不误删并发抢购中的其他商品）
                                 try:
                                     c_soup = BeautifulSoup(cart_check_text, "html.parser")
                                     for inp in c_soup.find_all("input", {"type": "submit"}):
                                         rname = inp.get("name", "")
-                                        if rname.startswith("cart_remove_") and rname != f"cart_remove_{item_id}":
-                                            self.session.post("https://www.dollyteria.com/cart", data={
-                                                "cart_operation_page": "step_zero_cart",
-                                                rname: "削除"
-                                            }, timeout=3)
+                                        if rname.startswith("cart_remove_"):
+                                            other_pid = rname[len("cart_remove_"):]
+                                            if other_pid != item_id and not AutoOrderHook.is_item_actively_buying(other_pid):
+                                                self.session.post("https://www.dollyteria.com/cart", data={
+                                                    "cart_operation_page": "step_zero_cart",
+                                                    rname: "削除"
+                                                }, timeout=3)
                                 except Exception:
                                     pass
                                 return True, "商品已在购物车中并已完成核验", False
@@ -2551,19 +2599,33 @@ class AutoOrderHook:
                 # 5. 其他未能识别的页面跳转 (如重定向回商品页但未入车)
                 if attempt < retries:
                     logger.warning(f"⚠️ [Auto-Order] 加购未能进入购物车 (页面: {r.url})，正在重新尝试加购 (第 {attempt + 1} 次)...")
-                    time.sleep(delay)
+                    if abort_event is not None:
+                        if abort_event.wait(timeout=delay):
+                            return False, "竞速双路已由另一路接管结束", False
+                    else:
+                        time.sleep(delay)
                     continue
 
             except (requests.Timeout, requests.ConnectionError) as e:
+                if abort_event is not None and abort_event.is_set():
+                    return False, "竞速双路已由另一路接管结束", False
                 if attempt < retries:
                     logger.warning(f"⚠️ [Auto-Order] 加购网络抖动 ({e})，正在迅速重试 (第 {attempt + 1} 次)...")
-                    time.sleep(delay)
+                    if abort_event is not None:
+                        if abort_event.wait(timeout=delay):
+                            return False, "竞速双路已由另一路接管结束", False
+                    else:
+                        time.sleep(delay)
                     continue
                 return False, f"加购网络超时: {e}", False
             except Exception as e:
                 logger.error(f"❌ [Auto-Order] 加购请求异常: {e}")
                 if attempt < retries:
-                    time.sleep(delay)
+                    if abort_event is not None:
+                        if abort_event.wait(timeout=delay):
+                            return False, "竞速双路已由另一路接管结束", False
+                    else:
+                        time.sleep(delay)
                     continue
                 return False, f"加购请求异常: {str(e)}", False
 
@@ -2914,7 +2976,36 @@ class AutoOrderHook:
         except Exception as e:
             logger.debug(f"[Auto-Order] 清理购物车时异常: {e}")
 
-    def execute_checkout(self, item_id: str, item_title: str = "", dry_run: bool = None, clear_after_dry_run: bool = True, payment_method: str = None, probe_recaptcha: bool = False, abort_event: Optional[threading.Event] = None, race_lane: int = 0) -> Dict:
+    def _safe_cleanup_failed_item(self, item_id: str):
+        """
+        售罄或失败退出时的安全购物车清理：
+        - 有其他不同商品正在并发结账时：仅精准删除当前 item_id，绝不连累同账号下正在结账的其他商品；
+        - 同商品还有兄弟竞速路正在运行：不触碰购物车，避免误伤兄弟通道；
+        - 单商品单路抢购且无其他活跃商品时：按原行为调用 clear_cart() 彻底清空。
+        """
+        pid = str(item_id or "").strip()
+        with AutoOrderHook._active_checkouts_lock:
+            total_active = AutoOrderHook._active_checkouts
+            same_item_active = AutoOrderHook._active_item_counts.get(pid, 0) if pid else 0
+            other_active = any(k != pid and v > 0 for k, v in AutoOrderHook._active_item_counts.items())
+
+        if other_active:
+            if pid:
+                try:
+                    self.session.post(
+                        "https://www.dollyteria.com/cart",
+                        data={"cart_operation_page": "step_zero_cart", f"cart_remove_{pid}": "削除"},
+                        timeout=3,
+                    )
+                except Exception:
+                    pass
+            return
+        if same_item_active > 1:
+            return
+        if total_active <= 1:
+            self.clear_cart()
+
+    def execute_checkout(self, item_id: str, item_title: str = "", dry_run: bool = None, clear_after_dry_run: bool = True, payment_method: str = None, probe_recaptcha: bool = False, abort_event: Optional[threading.Event] = None, race_lane: int = 0, is_priority: bool = False) -> Dict:
         """
         完整下单流水线：
         登录 -> 加购 (带 503 迅速微重试直至售罄) -> 地址/配送 -> 选中指定支付方式 -> 直达最终确认页 -> [Dry-Run 安全拦截 / 真实下单]
@@ -2940,7 +3031,7 @@ class AutoOrderHook:
         token_box = {"token": "", "issued_at": 0.0}
         used_tokens: List[str] = []
         entered_final_stage = False
-        AutoOrderHook._begin_active_checkout()
+        AutoOrderHook._begin_active_checkout(item_id=item_id, is_priority=is_priority)
         token_thread: Optional[threading.Thread] = None
         if not is_dry or probe_recaptcha:
             def _prefetch_recaptcha():
@@ -3035,7 +3126,20 @@ class AutoOrderHook:
                     break
                 if conf_attempt < 2:
                     logger.warning(f"⚠️ [Auto-Order] 保持购物车状态重新尝试推进结算流程 (第 {conf_attempt + 1}/2 次): {msg}")
-                    time.sleep(self.retry_delay)
+                    if abort_event is not None:
+                        if abort_event.wait(timeout=self.retry_delay):
+                            return {
+                                "success": False,
+                                "aborted": True,
+                                "step": "race_aborted",
+                                "dry_run": is_dry,
+                                "is_sold_out": False,
+                                "message": "双路竞速已由另一路率先完成或确认售罄，本路自动熔断退出",
+                                "steps_log": steps_log,
+                                "elapsed_sec": round(time.time() - t0, 2),
+                            }
+                    else:
+                        time.sleep(self.retry_delay)
             steps_log.append(f"推进结算并指定【{target_name}】: {'成功' if ok else '失败 (' + msg + ')'}")
             if not ok or not confirm_resp:
                 return {
@@ -3280,18 +3384,18 @@ class AutoOrderHook:
                         timeout=(2.5, 5.5),
                         allow_redirects=True,
                     )
-                    if abort_event is not None and abort_event.is_set():
-                        return {
-                            "success": False,
-                            "aborted": True,
-                            "step": "race_aborted",
-                            "dry_run": False,
-                            "is_sold_out": False,
-                            "message": "双路竞速已由另一路率先完成或确认售罄，本路自动熔断退出",
-                            "steps_log": steps_log,
-                            "elapsed_sec": round(time.time() - t0, 2),
-                        }
                     if not resp_complete:
+                        if abort_event is not None and abort_event.is_set():
+                            return {
+                                "success": False,
+                                "aborted": True,
+                                "step": "race_aborted",
+                                "dry_run": False,
+                                "is_sold_out": False,
+                                "message": "双路竞速已由另一路率先完成或确认售罄，本路自动熔断退出",
+                                "steps_log": steps_log,
+                                "elapsed_sec": round(time.time() - t0, 2),
+                            }
                         continue
                     try:
                         complete_text = resp_complete.content.decode("utf-8")
@@ -3310,7 +3414,7 @@ class AutoOrderHook:
                             f"🛑 [Auto-Order] 确认页提示商品 [{item_id}] 已售罄或库存归零 (URL: {resp_complete.url})，智能熔断立即终止重试！"
                         )
                         is_sold_out_at_confirm = True
-                        self.clear_cart()
+                        self._safe_cleanup_failed_item(item_id)
                         break
 
                     # 2. 若因 reCAPTCHA 验证未通过，立即释放旧令牌并在下一个预热 Tab (Round-Robin) 上实时重签新 Token 原地重交
@@ -3318,6 +3422,17 @@ class AutoOrderHook:
                         cur_tok = final_data.get("recaptcha_token", "")
                         if cur_tok:
                             provider.mark_token_outcome(cur_tok, success=False)
+                        if abort_event is not None and abort_event.is_set():
+                            return {
+                                "success": False,
+                                "aborted": True,
+                                "step": "race_aborted",
+                                "dry_run": False,
+                                "is_sold_out": False,
+                                "message": "双路竞速已由另一路率先完成或确认售罄，本路自动熔断退出",
+                                "steps_log": steps_log,
+                                "elapsed_sec": round(time.time() - t0, 2),
+                            }
                         if submit_attempt < max_recaptcha_attempts - 1:
                             logger.warning(
                                 f"⚠️ [Auto-Order] 最终提交遭遇 reCAPTCHA 校验拦截 (长度: {len(cur_tok)})，保持购物车与结算状态实时重签新令牌重试 "
@@ -3359,7 +3474,7 @@ class AutoOrderHook:
                     if any(k in complete_text for k in soldout_kws) or is_item_err_redirect:
                         if not is_sold_out_at_confirm:
                             is_sold_out_at_confirm = True
-                            self.clear_cart()
+                            self._safe_cleanup_failed_item(item_id)
 
                 err_detail_str = f" ({' / '.join(err_reasons[:2])})" if err_reasons else (" (商品在最后结算瞬间已被他人抢先买走售罄)" if is_sold_out_at_confirm else "")
                 steps_log.append(f"最终订单提交: {'下单成功！' if success else '提交返回异常' + err_detail_str}")
@@ -3387,7 +3502,7 @@ class AutoOrderHook:
         finally:
             if entered_final_stage:
                 AutoOrderHook._end_final_checkout_stage()
-            AutoOrderHook._end_active_checkout()
+            AutoOrderHook._end_active_checkout(item_id=item_id, is_priority=is_priority)
             if token_thread is not None and token_thread.is_alive():
                 def _cleanup_inflight():
                     token_thread.join(timeout=12.0)
@@ -3405,4 +3520,16 @@ class AutoOrderHook:
         lane_tag = f" [竞速路#{race_lane}]" if race_lane > 0 else ""
 
         logger.info(f"🚀 [Auto-Order 触发]{lane_tag} 规则 [{rule.get('name')}] 命中商品 [{pid}] {title} (￥{price}) (dry_run: {self.dry_run})")
-        return self.execute_checkout(item_id=pid, item_title=title, dry_run=self.dry_run, abort_event=abort_event, race_lane=race_lane)
+        extra_kw: Dict = {}
+        if abort_event is not None:
+            extra_kw["abort_event"] = abort_event
+        if race_lane:
+            extra_kw["race_lane"] = race_lane
+        if bool(rule.get("priority", False)):
+            extra_kw["is_priority"] = True
+        return self.execute_checkout(
+            item_id=pid,
+            item_title=title,
+            dry_run=self.dry_run,
+            **extra_kw,
+        )

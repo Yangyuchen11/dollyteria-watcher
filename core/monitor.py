@@ -157,9 +157,10 @@ class TriProbeBurstEngine:
         self._matched_priority_rule_keys: Set[str] = set()
 
     def _rule_key(self, rule: Dict) -> str:
+        rid = str(rule.get("id", "")).strip()
         name = str(rule.get("name", "")).strip()
         kws = ",".join(k.strip() for k in rule.get("keywords", []) if k.strip())
-        return f"{name}|{kws}"
+        return f"{rid}|{name}|{kws}"
 
     def get_priority_rules(self) -> List[Dict]:
         """获取当前所有已启用且开启了「🎯 优先 (priority=True)」的监控规则（支持复数优先规则并发狙击）"""
@@ -302,7 +303,7 @@ class TriProbeBurstEngine:
             self._yield_log_times.pop(probe_name, None)
             return False
 
-        full_yield = self._sniper_matched_in_burst or AutoOrderHook.is_final_checkout_active()
+        full_yield = AutoOrderHook.is_priority_checkout_active() or AutoOrderHook.is_final_checkout_active()
         now = time.time()
         last_log = self._yield_log_times.get(probe_name, 0.0)
         if now - last_log >= 5.0:
@@ -316,7 +317,7 @@ class TriProbeBurstEngine:
             t_full = time.time()
             while (
                 AutoOrderHook.is_checkout_active()
-                and (self._sniper_matched_in_burst or AutoOrderHook.is_final_checkout_active())
+                and (AutoOrderHook.is_priority_checkout_active() or AutoOrderHook.is_final_checkout_active())
                 and not self._stop_event.is_set()
                 and time.time() < self.burst_end_time
                 and (time.time() - t_full) < 45.0
@@ -941,6 +942,24 @@ class DollyteriaMonitor:
             self._seen_cache_tail = tail
         return self._seen_cache_set
 
+    def _merge_seen_ids(self, extra_ids) -> None:
+        """线程安全地向 state['seen_ids'] 增量合并新 ID，绝不用旧快照覆盖爆发探针刚写入的新 ID"""
+        with self._stream_lock:
+            seen_list = self.state.setdefault("seen_ids", [])
+            cur_set = self._get_seen_set_locked()
+            for sid in extra_ids:
+                s = str(sid).strip()
+                if s and s not in cur_set:
+                    cur_set.add(s)
+                    seen_list.append(s)
+            if len(seen_list) > 80000:
+                del seen_list[:-80000]
+                self._seen_cache_set = {str(x) for x in seen_list}
+            self._seen_cache_list = seen_list
+            self._seen_cache_len = len(seen_list)
+            self._seen_cache_head = seen_list[0] if seen_list else None
+            self._seen_cache_tail = seen_list[-1] if seen_list else None
+
     def _save_state(self, state_snapshot: Optional[Dict] = None, compact: bool = False):
         with self._state_save_lock:
             try:
@@ -979,6 +998,10 @@ class DollyteriaMonitor:
         effective_cfg = apply_env_secrets(safe_cfg)
         self.notifier.update_config(effective_cfg.get("notifications", {}))
         ao_cfg = effective_cfg.get("auto_order", {})
+        prev_user = self.auto_order.username
+        prev_pwd = self.auto_order.password
+        prev_pay = self.auto_order.payment_method
+
         self.auto_order.username = ao_cfg.get("username", "")
         self.auto_order.password = ao_cfg.get("password", "")
         self.auto_order.dry_run = ao_cfg.get("dry_run", False)
@@ -986,6 +1009,14 @@ class DollyteriaMonitor:
         self.auto_order.retry_delay = float(ao_cfg.get("retry_delay_sec", 0.15))
         self.auto_order.max_retries = HARDCODED_MAX_RETRIES
         self.auto_order.standby_workers_count = int(ao_cfg.get("standby_workers", 2))
+
+        creds_changed = (prev_user != self.auto_order.username) or (prev_pwd != self.auto_order.password)
+        pay_changed = (prev_pay != self.auto_order.payment_method)
+        if creds_changed:
+            self.auto_order.is_logged_in = False
+        if creds_changed or pay_changed:
+            self.auto_order._cached_shipping_params = None
+            self.auto_order._shared_shipping_params = None
 
         # 实时同步 reCAPTCHA v3 预热浏览器标签页池大小与备用会话数一致
         try:
@@ -1001,6 +1032,8 @@ class DollyteriaMonitor:
                 w.max_retries = self.auto_order.max_retries
                 w.dry_run = self.auto_order.dry_run
                 w.payment_method = self.auto_order.payment_method
+                if creds_changed or pay_changed:
+                    w._cached_shipping_params = None
 
         # 动态同步抢购并发线程池大小 (保证足够容纳 n*m+2 动态并发)
         new_max_workers = max(8, int(ao_cfg.get("standby_workers", 2)) + 2)
@@ -1012,9 +1045,12 @@ class DollyteriaMonitor:
 
         if self.auto_order.username and self.auto_order.password:
             def _update_login():
-                ok, _ = self.auto_order.login()
+                if not self.auto_order.is_logged_in:
+                    ok, _ = self.auto_order.login()
+                else:
+                    ok = True
                 if ok:
-                    self.auto_order.preload_standby_workers()
+                    self.auto_order.preload_standby_workers(force_refresh=creds_changed)
             threading.Thread(target=_update_login, name="AutoOrderUpdateLogin", daemon=True).start()
 
     def reset_seen_items(self):
@@ -1277,9 +1313,10 @@ class DollyteriaMonitor:
                     )
                     with result_lock:
                         lane_results[lane_idx] = res
-                    if res and (res.get("success") or res.get("is_sold_out")):
+                    is_early_sold_out = bool(res and res.get("is_sold_out") and res.get("step") == "add_to_cart")
+                    if res and (res.get("success") or is_early_sold_out):
                         if not race_stop_event.is_set():
-                            reason_txt = "下单成功" if res.get("success") else "确认官方售罄"
+                            reason_txt = "下单成功" if res.get("success") else "加购页确认官方已售罄"
                             logger.info(
                                 f"🏁 [多路竞速熔断] 商品 [{pid}] 竞速路#{lane_idx + 1} 已率先{reason_txt}，立即熔断其余并发通道！"
                             )
@@ -1709,8 +1746,8 @@ class DollyteriaMonitor:
                     logger.info(f"⚡⚡ [Auto-Order 自动续抢触发] 发现 {len(reorder_tasks)} 件未售罄商品符合续抢条件，自动发起新一轮抢购！")
                     self._execute_auto_orders_concurrent(reorder_tasks)
 
-            # 更新已见缓存与统计数据
-            self.state["seen_ids"] = list(seen_set)
+            # 更新已见缓存与统计数据 (线程安全增量合并，不覆盖爆发探针刚写入的新 ID)
+            self._merge_seen_ids(seen_set)
             stats = self.get_stats()
             stats["today_checks"] = stats.get("today_checks", 0) + 1
             stats["total_checks"] = stats.get("total_checks", 0) + 1
@@ -1739,7 +1776,7 @@ class DollyteriaMonitor:
         finally:
             self.is_checking = False
 
-    def sync_new_arrivals_to_archive(self, max_pages: int = 20) -> Dict:
+    def sync_new_arrivals_to_archive(self, max_pages: int = 20, post_burst_retry: bool = False) -> Dict:
         """
         全量同步 /new 最新上新流至商品归档库 (archive.db)
         支持抓取前 N 页（默认 5 页，500 件），包含在售与售罄状态，
@@ -1751,7 +1788,14 @@ class DollyteriaMonitor:
         pages_fetched = 0
         for p in range(1, max_pages + 1):
             try:
-                items = self.scraper.fetch_new_arrivals(num=100, page=p, in_stock_only=False)
+                if post_burst_retry:
+                    items = self.scraper.fetch_new_arrivals(num=100, page=p, in_stock_only=False, max_retries=5)
+                    if not items and getattr(self.scraper, "last_fetch_failed", False):
+                        logger.info(f"⏳ [扫尾同步] 第 {p} 页遇 503 余波，退避 1.5s 后补充重试一次...")
+                        time.sleep(1.5)
+                        items = self.scraper.fetch_new_arrivals(num=100, page=p, in_stock_only=False, max_retries=3)
+                else:
+                    items = self.scraper.fetch_new_arrivals(num=100, page=p, in_stock_only=False)
                 if not items:
                     break
                 pages_fetched += 1
@@ -1773,12 +1817,8 @@ class DollyteriaMonitor:
             try:
                 inserted, updated = self.archive_db.upsert_batch(all_items)
                 self.archive_db.set_new_arrivals_ids([it["id"] for it in all_items])
-                # 同步更新已见缓存与基准线，确保与归档数据库完全一致
-                seen_set = set(str(sid) for sid in self.state.get("seen_ids", []))
-                for it in all_items:
-                    if it.get("is_in_stock", True):
-                        seen_set.add(str(it["id"]).strip())
-                self.state["seen_ids"] = list(seen_set)
+                # 同步增量合并已见缓存与基准线，确保与归档数据库完全一致且不覆盖并发写入
+                self._merge_seen_ids(str(it["id"]).strip() for it in all_items if it.get("is_in_stock", True))
                 self._save_state()
             except Exception as e:
                 logger.error(f"写入归档库异常: {e}")

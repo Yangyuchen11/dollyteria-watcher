@@ -213,8 +213,8 @@ class RecaptchaTokenProvider:
         return self._target_pool_size
 
     def set_pool_size(self, count: int, sitekey: str = DEFAULT_RECAPTCHA_SITEKEY):
-        """动态设置并同步预热 Tab 标签页池大小 (与前端设置的定点前预热备用会话数保持一致)"""
-        target = max(1, min(16, int(count) if count is not None else 2))
+        """动态设置并同步预热 Tab 标签页池大小 (与前端/动态公式计算出的定点前预热备用会话数保持一致)"""
+        target = max(1, min(20, int(count) if count is not None else 2))
         with self._lock:
             changed = (self._target_pool_size != target)
             self._target_pool_size = target
@@ -2050,7 +2050,7 @@ class AutoOrderHook:
         dry_run: bool = True,
         payment_method: str = "cod",
         retry_delay: float = 0.15,
-        max_retries: int = 35,
+        max_retries: int = 300,
         standby_workers: int = 2,
         proxy: Optional[str] = None,
     ):
@@ -2059,7 +2059,7 @@ class AutoOrderHook:
         self.dry_run = dry_run
         self.payment_method = payment_method or "cod"
         self.retry_delay = float(retry_delay) if retry_delay is not None else 0.15
-        self.max_retries = int(max_retries) if max_retries is not None else 35
+        self.max_retries = int(max_retries) if max_retries is not None else 300
         self.standby_workers_count = int(standby_workers) if standby_workers is not None else 2
         self.proxy = (proxy or "").strip() or (RecaptchaTokenProvider._get_configured_proxy() or "")
         ua = RecaptchaTokenProvider.get_instance().browser_user_agent or DEFAULT_USER_AGENT
@@ -3250,9 +3250,10 @@ class AutoOrderHook:
                 is_sold_out_at_confirm = False
 
                 # 支持若遇到 reCAPTCHA 校验拦截时，保持购物车与确认页状态，自动轮换预热 Tab 实时重签新 Token 持续重试直至成功
-                # 换签上限设为预热备用会话数的 2 倍 (如 4 会话对应 8 次，最多 8 轮)，耗时仅 ~2.5s，确保每个预热 Tab 得到充分轮换
-                # 若 8 轮均未通过且商品未售罄，由外层「未售罄自动续抢机制」在下个巡检周期无缝接管，杜绝单线程死锁或中途耗时冷启动
-                max_recaptcha_attempts = min(8, max(4, self.standby_workers_count * 2))
+                # 重签保底不少于 8 次（最多随备用池扩容至 16 次），确保每个预热 Tab 得到充分轮换
+                # 若均未通过且商品未售罄，由外层「未售罄自动续抢机制」在下个巡检周期无缝接管，杜绝单线程死锁或中途耗时冷启动
+                max_recaptcha_resigns = min(16, max(8, self.standby_workers_count * 2))
+                max_recaptcha_attempts = max_recaptcha_resigns + 1
                 provider = RecaptchaTokenProvider.get_instance()
                 soldout_kws = [
                     "在庫が不足", "在庫数が0", "在庫数が 0", "在庫がありません",

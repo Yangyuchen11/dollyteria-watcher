@@ -49,6 +49,8 @@ else:
     STATE_PATH = os.path.abspath(os.environ.get("STATE_PATH", "data/state.json"))
     ARCHIVE_DB_PATH = os.path.abspath(os.environ.get("ARCHIVE_DB_PATH", "data/archive.db"))
 
+HARDCODED_MAX_RETRIES = 300
+
 DEFAULT_CONFIG = {
     "watches": [
         {
@@ -106,11 +108,12 @@ DEFAULT_CONFIG = {
         "username": "",
         "password": "",
         "payment_method": "cod",
-        "max_workers": 6,
+        "max_workers": 8,
         "standby_workers": 2,
         "retry_delay_sec": 0.15,
-        "max_retries": 35,
+        "max_retries": HARDCODED_MAX_RETRIES,
         "dual_lane_race": True,
+        "race_threads_per_item": 2,
     },
     "quick_buy": {
         "enabled": False,
@@ -723,9 +726,13 @@ class TriProbeBurstEngine:
                 logger.debug(f"⚠️ [{probe_label}] 请求异常: {e}")
                 had_error_d = True
 
+            rule_already_hit = r_key in self._matched_priority_rule_keys
             if had_error_d:
                 fail_streak_d += 1
-                if fail_streak_d <= 5:
+                if rule_already_hit:
+                    # 优先规则已命中过，遇 503 同步降频退避，避免挤占 A/B/C 与其他未命中优先探针的同 IP 配额
+                    sleep_time = min(1.20, 0.65 + (fail_streak_d - 1) * 0.12) + random.uniform(0.03, 0.08)
+                elif fail_streak_d <= 5:
                     sleep_time = min(0.20, 0.08 + (fail_streak_d - 1) * 0.025)
                 else:
                     backoff = min(0.35, 0.20 + (fail_streak_d - 5) * 0.03)
@@ -733,7 +740,6 @@ class TriProbeBurstEngine:
             else:
                 fail_streak_d = 0
                 elapsed = time.time() - t0
-                rule_already_hit = r_key in self._matched_priority_rule_keys
                 effective_interval = max(0.65, interval) if rule_already_hit else interval
                 sleep_time = max(0.05, effective_interval - elapsed)
 
@@ -758,7 +764,7 @@ class DollyteriaMonitor:
             dry_run=ao_cfg.get("dry_run", False),
             payment_method=ao_cfg.get("payment_method", "cod"),
             retry_delay=float(ao_cfg.get("retry_delay_sec", 0.15)),
-            max_retries=int(ao_cfg.get("max_retries", 35)),
+            max_retries=HARDCODED_MAX_RETRIES,
             standby_workers=int(ao_cfg.get("standby_workers", 2)),
         )
 
@@ -781,8 +787,8 @@ class DollyteriaMonitor:
         # 三路协同并发爆发探测引擎 (A:100件保底 | B:30件先锋 | C:30件交替)
         self._burst_engine = TriProbeBurstEngine(self)
 
-        # 异步非阻塞下单常驻线程池 (抓取与抢购彻底解耦，确保复数优先规则与双路竞速互不饥饿)
-        max_workers = max(8, int(ao_cfg.get("max_workers", 6)))
+        # 异步非阻塞下单常驻线程池 (抓取与抢购彻底解耦，确保复数优先规则与多路竞速互不饥饿)
+        max_workers = max(8, int(ao_cfg.get("standby_workers", 2)) + 2)
         self._order_executor = concurrent.futures.ThreadPoolExecutor(max_workers=max_workers, thread_name_prefix="AutoOrderWorker")
 
         # 若配置了账号密码，系统启动时在后台自动预登录并保持会话与备用池
@@ -793,22 +799,55 @@ class DollyteriaMonitor:
                     self.auto_order.preload_standby_workers()
             threading.Thread(target=_startup_login, name="AutoOrderStartupLogin", daemon=True).start()
 
+    def compute_dynamic_standby_workers(self, cfg: Dict) -> int:
+        """
+        根据「优先规则数 n × 单商品竞速线程数 m + 2 备用会话」动态计算并回写预热会话数：
+        - n = 已启用且开启「🎯 优先」的规则条数
+        - m_eff = 开启竞速时的 race_threads_per_item (1..6, 默认 2)，关闭竞速时为 1
+        - +2 = 非优先规则与瞬时兜底的备用会话缓冲
+        - 结果限制在 [2, 20] 区间内
+        """
+        watches = cfg.get("watches", [])
+        n = sum(
+            1
+            for r in (watches if isinstance(watches, list) else [])
+            if isinstance(r, dict) and r.get("enabled", True) and r.get("priority", False)
+        )
+        ao = cfg.setdefault("auto_order", {})
+        if not isinstance(ao, dict):
+            ao = {}
+            cfg["auto_order"] = ao
+        try:
+            raw_m = int(ao.get("race_threads_per_item", 2) or 2)
+        except (TypeError, ValueError):
+            raw_m = 2
+        raw_m = max(1, min(6, raw_m))
+        ao["race_threads_per_item"] = raw_m
+        race_enabled = bool(ao.get("dual_lane_race", True))
+        m_eff = raw_m if race_enabled else 1
+        computed = max(2, min(20, n * m_eff + 2))
+        ao["standby_workers"] = computed
+        ao["max_workers"] = max(8, computed + 2)
+        ao["max_retries"] = HARDCODED_MAX_RETRIES
+        return computed
+
     def _normalize_watch_priorities(self, cfg: Dict):
         """
-        规范化监控规则中的「🎯 优先 (priority)」开关（支持复数优先规则独立并发狙击与同时购买）：
+        规范化监控规则中的「🎯 优先 (priority)」开关（支持复数优先规则独立并发狙击与同时购买），
+        并联动刷新动态预热备用会话数 (n * m + 2)：
         - 未启用的规则 (enabled=False) 自动取消 priority
         - 允许同时开启多条已启用规则的 priority=True
         """
         watches = cfg.get("watches", [])
-        if not isinstance(watches, list):
-            return
-        for rule in watches:
-            if not isinstance(rule, dict):
-                continue
-            if not rule.get("enabled", True):
-                rule["priority"] = False
-            else:
-                rule["priority"] = bool(rule.get("priority", False))
+        if isinstance(watches, list):
+            for rule in watches:
+                if not isinstance(rule, dict):
+                    continue
+                if not rule.get("enabled", True):
+                    rule["priority"] = False
+                else:
+                    rule["priority"] = bool(rule.get("priority", False))
+        self.compute_dynamic_standby_workers(cfg)
 
     def _load_config(self) -> Dict:
         if os.path.exists(CONFIG_PATH):
@@ -945,7 +984,7 @@ class DollyteriaMonitor:
         self.auto_order.dry_run = ao_cfg.get("dry_run", False)
         self.auto_order.payment_method = ao_cfg.get("payment_method", "cod")
         self.auto_order.retry_delay = float(ao_cfg.get("retry_delay_sec", 0.15))
-        self.auto_order.max_retries = int(ao_cfg.get("max_retries", 35))
+        self.auto_order.max_retries = HARDCODED_MAX_RETRIES
         self.auto_order.standby_workers_count = int(ao_cfg.get("standby_workers", 2))
 
         # 实时同步 reCAPTCHA v3 预热浏览器标签页池大小与备用会话数一致
@@ -963,8 +1002,8 @@ class DollyteriaMonitor:
                 w.dry_run = self.auto_order.dry_run
                 w.payment_method = self.auto_order.payment_method
 
-        # 动态同步抢购并发线程池大小
-        new_max_workers = int(ao_cfg.get("max_workers", 6))
+        # 动态同步抢购并发线程池大小 (保证足够容纳 n*m+2 动态并发)
+        new_max_workers = max(8, int(ao_cfg.get("standby_workers", 2)) + 2)
         if hasattr(self._order_executor, "_max_workers") and self._order_executor._max_workers != new_max_workers:
             try:
                 self._order_executor._max_workers = new_max_workers
@@ -1111,15 +1150,21 @@ class DollyteriaMonitor:
         多线程并发抢购不同商品 (异步非阻塞流水线)：
         order_tasks: [(item, rule), ...]
         - 不同商品各自使用完全独立的 Worker (独立 Session/Cookie 互不冲突) 并发同时抢购；
-        - 开启「双路错峰双保险竞速 (dual_lane_race)」的优先规则商品（真实下单模式），
-          将为该商品启动 2 路独立 Session 错峰 (200ms) 双保险竞速，并共享一个熔断 Event：
-          任意一路下单成功或确认售罄立即熔断另一路，防单路撞上服务端长排队卡死！
+        - 开启「多路错峰双保险竞速」的优先规则商品（真实下单模式，race_threads_per_item >= 2），
+          将为该商品启动 m 路独立 Session 错峰竞速，并共享一个熔断 Event：
+          任意一路下单成功或确认售罄立即熔断其余通道，防单路撞上服务端长排队卡死！
         wait_completion: 默认为 False，即提交至常驻线程池后立即返回，让主监控/抓取线程毫无阻碍地继续发起下一轮 /new 抓取！
         """
         if not order_tasks:
             return
 
-        dual_lane_enabled = bool(self.config.get("auto_order", {}).get("dual_lane_race", True))
+        ao_cfg = self.config.get("auto_order", {})
+        dual_lane_enabled = bool(ao_cfg.get("dual_lane_race", True))
+        try:
+            raw_m = int(ao_cfg.get("race_threads_per_item", 2) or 2)
+        except (TypeError, ValueError):
+            raw_m = 2
+        race_threads = max(1, min(6, raw_m)) if dual_lane_enabled else 1
 
         def _finalize_order_result(item: Dict, rule: Dict, order_res: Optional[Dict]):
             pid = str(item.get("id", "")).strip()
@@ -1186,13 +1231,13 @@ class DollyteriaMonitor:
 
         def _worker_task(item: Dict, rule: Dict):
             pid = str(item.get("id", "")).strip()
-            use_dual_race = (
-                dual_lane_enabled
+            use_multi_race = (
+                race_threads >= 2
                 and bool(rule.get("priority", False))
                 and not self.auto_order.dry_run
             )
 
-            if not use_dual_race:
+            if not use_multi_race:
                 worker = None
                 try:
                     worker = self.auto_order.get_worker()
@@ -1207,14 +1252,15 @@ class DollyteriaMonitor:
                     if worker:
                         self.auto_order.release_worker(worker)
 
-            # 2 路错峰双保险竞速（带共享成功/售罄熔断）
+            # m 路错峰双保险竞速（带共享成功/售罄熔断）
             race_stop_event = threading.Event()
-            lane_results: List[Optional[Dict]] = [None, None]
+            lane_results: List[Optional[Dict]] = [None] * race_threads
             result_lock = threading.Lock()
+            stagger_step = 0.20 if race_threads == 2 else 0.18
 
             logger.info(
-                f"🏎️⚡ [双路错峰竞速启动] 优先规则 [{rule.get('name', '')}] 命中商品 [{pid}] {item.get('title', '')}，"
-                f"启动 2 路独立会话错峰 (200ms) 双保险竞速（共享成功/售罄瞬时熔断）！"
+                f"🏎️⚡ [多路错峰竞速启动] 优先规则 [{rule.get('name', '')}] 命中商品 [{pid}] {item.get('title', '')}，"
+                f"启动 {race_threads} 路独立会话错峰竞速（共享成功/售罄瞬时熔断）！"
             )
 
             def _run_lane(lane_idx: int, stagger_sec: float):
@@ -1235,7 +1281,7 @@ class DollyteriaMonitor:
                         if not race_stop_event.is_set():
                             reason_txt = "下单成功" if res.get("success") else "确认官方售罄"
                             logger.info(
-                                f"🏁 [双路竞速熔断] 商品 [{pid}] 竞速路#{lane_idx + 1} 已率先{reason_txt}，立即熔断另一路并发通道！"
+                                f"🏁 [多路竞速熔断] 商品 [{pid}] 竞速路#{lane_idx + 1} 已率先{reason_txt}，立即熔断其余并发通道！"
                             )
                             race_stop_event.set()
                 except Exception as e:
@@ -1246,14 +1292,21 @@ class DollyteriaMonitor:
                     if lane_worker:
                         self.auto_order.release_worker(lane_worker)
 
-            t1 = threading.Thread(target=_run_lane, args=(0, 0.0), name=f"RaceLane1_{pid}", daemon=True)
-            t2 = threading.Thread(target=_run_lane, args=(1, 0.20), name=f"RaceLane2_{pid}", daemon=True)
-            t1.start()
-            t2.start()
-            t1.join()
-            t2.join()
+            lane_threads = [
+                threading.Thread(
+                    target=_run_lane,
+                    args=(idx, round(stagger_step * idx, 3)),
+                    name=f"RaceLane{idx + 1}_{pid}",
+                    daemon=True,
+                )
+                for idx in range(race_threads)
+            ]
+            for lt in lane_threads:
+                lt.start()
+            for lt in lane_threads:
+                lt.join()
 
-            # 从双路结果中合并选出唯一权威结论 (成功 > 明确售罄 > 非熔断失败 > 兜底)
+            # 从多路结果中合并选出唯一权威结论 (成功 > 明确售罄 > 非熔断失败 > 兜底)
             valid_results = [r for r in lane_results if isinstance(r, dict)]
             chosen_res: Optional[Dict] = None
             for r in valid_results:

@@ -462,7 +462,7 @@ def create_app(monitor: DollyteriaMonitor, scheduler: DollyteriaScheduler) -> Fl
             dry_run=True,
             payment_method=payment_method,
             retry_delay=float(ao_cfg.get("retry_delay_sec", 0.15)),
-            max_retries=int(ao_cfg.get("max_retries", 35)),
+            max_retries=300,
         )
         probe_recaptcha = bool(data.get("probe_recaptcha", True))
         res = ao.execute_checkout(
@@ -577,7 +577,7 @@ def create_app(monitor: DollyteriaMonitor, scheduler: DollyteriaScheduler) -> Fl
         worker.dry_run = dry_run
         worker.payment_method = payment_method
         worker.retry_delay = float(ao_cfg.get("retry_delay_sec", 0.15))
-        worker.max_retries = int(ao_cfg.get("max_retries", 35))
+        worker.max_retries = 300
         try:
             res = worker.execute_checkout(
                 item_id=item_id,

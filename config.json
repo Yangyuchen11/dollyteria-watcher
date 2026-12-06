@@ -1,14 +1,16 @@
 {
   "auto_order": {
+    "username": "",
+    "password": "",
     "dry_run": false,
     "enabled": true,
-    "max_retries": 300,
-    "max_workers": 10,
-    "password": "",
     "payment_method": "store_pickup",
+    "max_workers": 8,
+    "standby_workers": 5,
     "retry_delay_sec": 0.05,
-    "standby_workers": 4,
-    "username": ""
+    "max_retries": 300,
+    "dual_lane_race": true,
+    "race_threads_per_item": 3
   },
   "notifications": {
     "desktop_enabled": true,
@@ -180,19 +182,19 @@
       "search_mode": "new_stream"
     },
     {
+      "auto_order": true,
+      "enabled": true,
+      "exclude_keywords": [],
       "id": "w_1796557974763",
-      "name": "SD女の子/ミミ",
       "keywords": [
         "SD女の子/ミミ"
       ],
-      "exclude_keywords": [],
-      "min_price": 70000,
-      "max_price": 0,
-      "search_mode": "new_stream",
       "match_mode": "all",
-      "auto_order": true,
+      "max_price": 0,
+      "min_price": 70000,
+      "name": "SD女の子/ミミ",
       "priority": true,
-      "enabled": true
+      "search_mode": "new_stream"
     }
   ],
   "web_password": ""

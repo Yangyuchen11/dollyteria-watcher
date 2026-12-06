@@ -102,6 +102,8 @@ class DollyteriaScheduler:
         logger.info(f"⚡ 爆发模式 (Burst Mode) 已开启！将持续高频检测 {dur} 秒。")
         # 预先登录并储备备用 Worker 会话，保障爆发抢购零秒出击
         if hasattr(self.monitor, "auto_order") and self.monitor.auto_order:
+            if hasattr(self.monitor, "compute_dynamic_standby_workers"):
+                self.monitor.auto_order.standby_workers_count = self.monitor.compute_dynamic_standby_workers(self.monitor.config)
             self.monitor.auto_order.preload_standby_workers()
         # 启动三路并发极速探针 (A:100件保底 | B:30件先锋 | C:30件交替)
         if hasattr(self.monitor, "start_burst_probes"):
@@ -161,6 +163,8 @@ class DollyteriaScheduler:
                         logger.info(f"⏳ 距离定点上新 [{next_label}] 剩余 {rem_drop_sec} 秒 (临战保鲜期)，强制执行备用 Worker 会话刷新、购物车预清理与风控池自愈...")
                         if hasattr(self.monitor, "auto_order") and self.monitor.auto_order:
                             ao = self.monitor.auto_order
+                            if hasattr(self.monitor, "compute_dynamic_standby_workers"):
+                                ao.standby_workers_count = self.monitor.compute_dynamic_standby_workers(self.monitor.config)
                             ao.preload_standby_workers(force_refresh=True)
                             if getattr(ao, "username", "") and getattr(ao, "password", ""):
                                 threading.Thread(
@@ -176,6 +180,8 @@ class DollyteriaScheduler:
                         self._prewarmed_drop_markers.add(prewarm_marker)
                         logger.info(f"⏳ 距离定点上新 [{next_label}] 仅剩 {rem_drop_sec} 秒，核验备用 Worker 会话与风控通道完全就绪...")
                         if hasattr(self.monitor, "auto_order") and self.monitor.auto_order:
+                            if hasattr(self.monitor, "compute_dynamic_standby_workers"):
+                                self.monitor.auto_order.standby_workers_count = self.monitor.compute_dynamic_standby_workers(self.monitor.config)
                             self.monitor.auto_order.preload_standby_workers(force_refresh=False)
 
                 # 阶段 3 (临战 3 秒)：并发预建连探针 A/B/C/D 与下单 Worker 的底层 TCP + TLS 1.3 长连接池

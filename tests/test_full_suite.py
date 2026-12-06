@@ -2914,29 +2914,32 @@ class TestRealOrderReliabilityAndRecaptcha(IsolatedMonitorTestCase):
 
     def test_51_priority_rule_exclusivity_and_probe_d_sniper(self):
         """
-        测试监控规则「🎯 优先 (priority)」全局唯一互斥约束与探针 D (BurstWorker_D_Sniper) 直达狙击：
-        1. 多条规则同时标记 priority=True 或规则被禁用 (enabled=False) 时，update_config 自动归一确保全站最多仅 1 条有效优先规则；
-        2. 探针 D 仅在存在有效 priority 规则时发起 /product-list/?keyword=... 直搜请求，直接命中目标并触发下单；
-        3. 支持 AND (合并关键词) 与 OR (多词轮询) 两种模式。
+        测试监控规则「🎯 优先 (priority)」复数并发支持、动态备用会话计算 (n*m+2) 与探针 D 直达狙击：
+        1. 已停用规则 (enabled=False) 自动取消 priority；已启用规则允许复数同时开启 priority=True；
+        2. update_config 自动按公式 n * m + 2 计算 standby_workers（2 * 2 + 2 = 6）；
+        3. 探针 D 直接发起 /product-list/?keyword=... 直搜请求，命中目标并触发下单。
         """
         monitor = DollyteriaMonitor()
         new_cfg = dict(monitor.config)
         new_cfg["watches"] = [
             {"id": "w_disabled", "name": "停用规则", "keywords": ["A"], "enabled": False, "auto_order": True, "priority": True},
             {"id": "w_prio_1", "name": "F-26 优先狙击", "keywords": ["SD", "F-26"], "match_mode": "all", "enabled": True, "auto_order": True, "priority": True},
-            {"id": "w_prio_2", "name": "第二条误开优先", "keywords": ["DearSD"], "match_mode": "all", "enabled": True, "auto_order": True, "priority": True},
+            {"id": "w_prio_2", "name": "第二条开启优先", "keywords": ["DearSD"], "match_mode": "all", "enabled": True, "auto_order": True, "priority": True},
         ]
         monitor.update_config(new_cfg)
 
         self.assertFalse(monitor.config["watches"][0]["priority"], "已停用规则的 priority 必须自动归零")
         self.assertTrue(monitor.config["watches"][1]["priority"], "第一条有效优先规则应当保持 priority=True")
-        self.assertFalse(monitor.config["watches"][2]["priority"], "后续规则的 priority 必须被互斥置为 False")
+        self.assertTrue(monitor.config["watches"][2]["priority"], "复数已启用规则应当允许同时保持 priority=True")
 
+        prio_rules = monitor._burst_engine.get_priority_rules()
+        self.assertEqual(len(prio_rules), 2)
+        self.assertEqual(monitor.config["auto_order"]["standby_workers"], 6)
         prio_rule = monitor._burst_engine.get_priority_rule()
         self.assertIsNotNone(prio_rule)
         self.assertEqual(prio_rule["id"], "w_prio_1")
 
-        # 验证探针 D 直接调用 search_products("SD F-26", num=30) 并送入 process_stream_items
+        # 验证探针 D (槽位 0，总槽位 2 时负责索引 0 即 w_prio_1) 直接调用 search_products("SD F-26", num=30)
         searched_keywords = []
         sniper_item = {"id": "812708", "title": "SD/フルチョイス:F-26", "model_number": "U-26-11-12", "price": 55000, "is_in_stock": True}
 
@@ -2953,7 +2956,7 @@ class TestRealOrderReliabilityAndRecaptcha(IsolatedMonitorTestCase):
 
         monitor._burst_engine._stop_event.clear()
         monitor._burst_engine.burst_end_time = time.time() + 5.0
-        monitor._burst_engine._worker_d_sniper()
+        monitor._burst_engine._worker_d_sniper(slot_idx=0, total_slots=2)
 
         self.assertEqual(searched_keywords, [("SD F-26", 30)])
         self.assertEqual(len(ordered_tasks), 1)

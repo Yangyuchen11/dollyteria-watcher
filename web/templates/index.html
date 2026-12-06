@@ -780,39 +780,24 @@
 
                     <div class="form-row">
                         <div class="form-group col-6">
-                            <label class="form-label">抢购并发最大线程数 (Workers)</label>
-                            <input type="number" id="ao-max-workers" class="form-control" value="6" min="1" max="16">
-                            <span class="form-tip">支持不同商品并行抢购；2核服务器建议 4 ~ 8 线程</span>
-                        </div>
-                        <div class="form-group col-6">
-                            <label class="form-label">定点前预热备用会话数 (Standby Sessions)</label>
-                            <input type="number" id="ao-standby-workers" class="form-control" value="2" min="1" max="8">
-                            <span class="form-tip">定点前提前登录待命，并在后台 Chrome 同步预热相同数量的独立 reCAPTCHA v3 标签页，实现多线程 0 秒并发签发；建议 2 ~ 4 个</span>
-                        </div>
-                    </div>
-
-                    <div class="form-row">
-                        <div class="form-group col-6">
                             <label class="form-label">503 / 官网繁忙重试间隔 (秒)</label>
                             <input type="number" id="ao-retry-delay" class="form-control" value="0.15" step="0.05" min="0.05" max="2.0">
-                            <span class="form-tip">遭遇官网排队或 503 时的微重试间隔，建议 0.1 ~ 0.2 秒</span>
+                            <span class="form-tip">遭遇官网排队或 503 时的微重试间隔，建议 0.05 ~ 0.2 秒（后台已固定最大重试 300 次，遇售罄自动熔断）</span>
                         </div>
                         <div class="form-group col-6">
-                            <label class="form-label">503 / 官网繁忙最大重试次数</label>
-                            <input type="number" id="ao-max-retries" class="form-control" value="35" min="5" max="500">
-                            <span class="form-tip">中途若遇官方售罄将立即终止；建议 30 ~ 50 次 (约 5~8 秒)</span>
+                            <label class="form-label">单商品同时竞速线程数 (m)</label>
+                            <input type="number" id="ao-race-threads" class="form-control" value="2" min="1" max="6">
+                            <span class="form-tip">单个优先商品同时投入的独立竞速会话数，默认 2（建议 2 ~ 3，过高易触发同 IP 503 限流）</span>
                         </div>
                     </div>
-
-
 
                     <div class="form-row">
                         <div class="form-group col-12">
-                            <label class="checkbox-label" style="display:flex;align-items:center;gap:8px;cursor:pointer;">
+                            <label class="checkbox-label" style="display:flex;align-items:center;gap:8px;cursor:pointer;margin-top:4px;">
                                 <input type="checkbox" id="ao-dual-lane-race" checked>
-                                <span>🏎️ 开启「优先规则」2 路错峰双保险竞速（带共享成功/售罄瞬时熔断）</span>
+                                <span>🏎️ 开启「优先规则」多路错峰双保险竞速（共享成功/售罄瞬时熔断）</span>
                             </label>
-                            <span class="form-tip">针对开启「🎯 优先」的目标商品，自动调度 2 个独立备用会话错峰 200ms 并行冲刺，防止单路撞上服务端长排队卡死；任一路成功或确认售罄即刻熔断另一路。支持复数优先规则互不冲突同时抢购。</span>
+                            <span id="ao-standby-formula-tip" class="form-tip">针对开启「🎯 优先」的目标商品，自动调度多路独立会话错峰冲刺，任一路成功或确认售罄即刻熔断其余通道</span>
                         </div>
                     </div>
 

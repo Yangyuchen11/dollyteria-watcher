@@ -96,11 +96,10 @@ const elements = {
     aoModeIcon: document.getElementById('ao-mode-icon'),
     aoModeTitle: document.getElementById('ao-mode-title'),
     aoModeDesc: document.getElementById('ao-mode-desc'),
-    aoMaxWorkers: document.getElementById('ao-max-workers'),
-    aoStandbyWorkers: document.getElementById('ao-standby-workers'),
+    aoStandbyFormulaTip: document.getElementById('ao-standby-formula-tip'),
     aoRetryDelay: document.getElementById('ao-retry-delay'),
-    aoMaxRetries: document.getElementById('ao-max-retries'),
     aoDualLaneRace: document.getElementById('ao-dual-lane-race'),
+    aoRaceThreads: document.getElementById('ao-race-threads'),
 
     // 档案库一键下单 (独立开关与仿真控制)
     quickBuyEnabled: document.getElementById('quick-buy-enabled'),
@@ -573,7 +572,7 @@ function renderWatches() {
         }
 
         if (priorityEnabled) {
-            statusBadgeHtml += ' <span class="rule-status-badge status-priority-sniper" title="已开启探针 D 优先狙击通道（全站唯一），爆发期将绕开 /new 翻页直接搜索命中该规则关键词">🎯 探针D优先狙击</span>';
+            statusBadgeHtml += ' <span class="rule-status-badge status-priority-sniper" title="已开启探针 D 优先狙击通道（支持复数优先规则独立并发狙击），爆发期将绕开 /new 翻页直接搜索命中该规则关键词">🎯 探针D优先狙击</span>';
         }
         card.className = `watch-card ${rule.enabled ? '' : 'disabled'} ${modeCardClass} ${priorityEnabled ? 'priority-active' : ''}`;
 
@@ -723,6 +722,8 @@ function renderWatches() {
             }
         });
     });
+
+    computeAndRenderDynamicStandby();
 }
 
 // 初始化时分秒精细下拉选择器
@@ -884,6 +885,29 @@ function populateNotifiersForm() {
     }
 }
 
+function computeAndRenderDynamicStandby() {
+    const watches = currentConfig?.watches || [];
+    const n = watches.filter(r => r && r.enabled !== false && r.priority).length;
+    const ao = currentConfig?.auto_order || {};
+    const raceOn = elements.aoDualLaneRace
+        ? elements.aoDualLaneRace.checked
+        : (ao.dual_lane_race ?? true);
+    const parsedM = parseInt(elements.aoRaceThreads?.value ?? ao.race_threads_per_item ?? 2);
+    const rawM = Math.max(1, Math.min(6, Number.isFinite(parsedM) ? parsedM : 2));
+    const mEff = raceOn ? rawM : 1;
+    const total = Math.max(2, Math.min(20, n * mEff + 2));
+
+    if (elements.aoRaceThreads) {
+        elements.aoRaceThreads.disabled = !raceOn;
+    }
+    if (elements.aoStandbyFormulaTip) {
+        elements.aoStandbyFormulaTip.textContent = raceOn
+            ? `针对开启「🎯 优先」的目标商品，自动调度多路独立会话错峰冲刺，任一路成功或确认售罄即刻熔断其余通道（后台当前自动预热 ${total} 个会话与 reCAPTCHA 标签页：n=${n} × m=${rawM} + 2）`
+            : `竞速已关闭：优先规则按单线程执行（后台当前自动预热 ${total} 个会话与 reCAPTCHA 标签页：n=${n} × 1 + 2）`;
+    }
+    return { n, rawM, mEff, total };
+}
+
 // 自动下单表单同步
 function populateAutoOrderForm() {
     const ao = currentConfig?.auto_order || {};
@@ -915,11 +939,10 @@ function populateAutoOrderForm() {
     if (elements.aoTestPaySelect) {
         elements.aoTestPaySelect.value = (pm === 'bank' || pm === '銀行振込') ? 'bank_transfer' : pm;
     }
-    if (elements.aoMaxWorkers) elements.aoMaxWorkers.value = ao.max_workers ?? 6;
-    if (elements.aoStandbyWorkers) elements.aoStandbyWorkers.value = ao.standby_workers ?? 2;
     if (elements.aoRetryDelay) elements.aoRetryDelay.value = ao.retry_delay_sec ?? 0.15;
-    if (elements.aoMaxRetries) elements.aoMaxRetries.value = ao.max_retries ?? 35;
     if (elements.aoDualLaneRace) elements.aoDualLaneRace.checked = ao.dual_lane_race ?? true;
+    if (elements.aoRaceThreads) elements.aoRaceThreads.value = ao.race_threads_per_item ?? 2;
+    computeAndRenderDynamicStandby();
     updateAoModeBanner();
 }
 
@@ -1489,23 +1512,37 @@ function bindEvents() {
         });
     }
 
+    if (elements.aoDualLaneRace) {
+        elements.aoDualLaneRace.addEventListener('change', () => computeAndRenderDynamicStandby());
+    }
+    if (elements.aoRaceThreads) {
+        elements.aoRaceThreads.addEventListener('input', () => computeAndRenderDynamicStandby());
+        elements.aoRaceThreads.addEventListener('change', () => {
+            const { rawM } = computeAndRenderDynamicStandby();
+            elements.aoRaceThreads.value = rawM;
+        });
+    }
+
     // 保存自动下单设置
     if (elements.btnSaveAutoOrder) {
         elements.btnSaveAutoOrder.addEventListener('click', () => {
             const selectedPayRadio = document.querySelector('input[name="ao-payment-method"]:checked');
             const payMethod = selectedPayRadio ? selectedPayRadio.value : 'cod';
             const isEnabled = elements.aoEnabled ? elements.aoEnabled.checked : false;
+            const { rawM, total } = computeAndRenderDynamicStandby();
+            if (elements.aoRaceThreads) elements.aoRaceThreads.value = rawM;
             currentConfig.auto_order = {
                 username: elements.aoUsername.value.trim(),
                 password: elements.aoPassword.value.trim(),
                 dry_run: false,
                 enabled: isEnabled,
                 payment_method: payMethod,
-                max_workers: parseInt(elements.aoMaxWorkers?.value) || 6,
-                standby_workers: parseInt(elements.aoStandbyWorkers?.value) || 2,
+                max_workers: Math.max(8, total + 2),
+                standby_workers: total,
                 retry_delay_sec: parseFloat(elements.aoRetryDelay?.value) || 0.15,
-                max_retries: parseInt(elements.aoMaxRetries?.value) || 35,
-                dual_lane_race: elements.aoDualLaneRace ? elements.aoDualLaneRace.checked : true
+                max_retries: 300,
+                dual_lane_race: elements.aoDualLaneRace ? elements.aoDualLaneRace.checked : true,
+                race_threads_per_item: rawM
             };
             if (elements.quickBuyEnabled) {
                 if (!currentConfig.quick_buy) currentConfig.quick_buy = {};

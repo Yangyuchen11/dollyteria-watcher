@@ -1994,6 +1994,7 @@ class RecaptchaTokenProvider:
 class AutoOrderHook:
     _active_checkouts_lock = threading.Lock()
     _active_checkouts = 0
+    _final_stage_checkouts = 0
     _checkout_started_at = 0.0
 
     @classmethod
@@ -2009,12 +2010,30 @@ class AutoOrderHook:
             cls._active_checkouts = max(0, cls._active_checkouts - 1)
             if cls._active_checkouts == 0:
                 cls._checkout_started_at = 0.0
+                cls._final_stage_checkouts = 0
+
+    @classmethod
+    def _begin_final_checkout_stage(cls):
+        """标记已有商品成功入车并进入 /cart/customer -> /cart/shipping -> /cart/confirm 最终结算冲刺阶段"""
+        with cls._active_checkouts_lock:
+            cls._final_stage_checkouts += 1
+
+    @classmethod
+    def _end_final_checkout_stage(cls):
+        with cls._active_checkouts_lock:
+            cls._final_stage_checkouts = max(0, cls._final_stage_checkouts - 1)
 
     @classmethod
     def is_checkout_active(cls) -> bool:
         """检查当前是否有活跃的自动下单/结算任务正在冲刺"""
         with cls._active_checkouts_lock:
             return cls._active_checkouts > 0
+
+    @classmethod
+    def is_final_checkout_active(cls) -> bool:
+        """检查当前是否有商品已入车并处于最终结算提交冲刺阶段"""
+        with cls._active_checkouts_lock:
+            return cls._final_stage_checkouts > 0
 
     @classmethod
     def get_active_checkout_age(cls) -> float:
@@ -2110,26 +2129,40 @@ class AutoOrderHook:
         for h in ["sec-ch-ua", "sec-ch-ua-mobile", "sec-ch-ua-platform"]:
             self.session.headers.pop(h, None)
 
-    def _safe_request(self, method: str, url: str, max_retries: Optional[int] = None, retry_delay: Optional[float] = None, **kwargs) -> Optional[requests.Response]:
+    def _safe_request(self, method: str, url: str, max_retries: Optional[int] = None, retry_delay: Optional[float] = None, abort_event: Optional[threading.Event] = None, **kwargs) -> Optional[requests.Response]:
         """带有 503/繁忙/网络抖动迅速重试的 HTTP 请求包装器 (默认继承 auto_order.max_retries，如 35 次)"""
         retries = self.max_retries if max_retries is None else int(max_retries)
         delay = self.retry_delay if retry_delay is None else retry_delay
         for attempt in range(retries + 1):
+            if abort_event is not None and abort_event.is_set():
+                return None
             try:
                 resp = self.session.request(method, url, **kwargs)
+                if abort_event is not None and abort_event.is_set():
+                    return None
                 is_busy = resp.status_code in [429, 502, 503, 504] or any(
                     k in resp.text for k in ["アクセス集中", "大変混み合っております", "回線が混雑", "ただいま混雑"]
                 )
                 if is_busy:
                     if attempt < retries:
                         logger.warning(f"[Auto-Order] 结算推进 {url} 遇到繁忙 ({resp.status_code}/排队)，正在迅速重试 (第 {attempt + 1}/{retries} 次)...")
-                        time.sleep(delay)
+                        if abort_event is not None:
+                            if abort_event.wait(timeout=delay):
+                                return None
+                        else:
+                            time.sleep(delay)
                         continue
                 return resp
             except (requests.Timeout, requests.ConnectionError) as e:
+                if abort_event is not None and abort_event.is_set():
+                    return None
                 if attempt < retries:
                     logger.warning(f"[Auto-Order] 结算推进 {url} 网络异常 ({e})，正在迅速重试 (第 {attempt + 1}/{retries} 次)...")
-                    time.sleep(delay)
+                    if abort_event is not None:
+                        if abort_event.wait(timeout=delay):
+                            return None
+                    else:
+                        time.sleep(delay)
                     continue
             except Exception as e:
                 logger.error(f"[Auto-Order] 请求 {url} 发生未捕获异常: {e}")
@@ -2371,7 +2404,7 @@ class AutoOrderHook:
             logger.error(f"❌ [Auto-Order] {msg}")
             return False, msg
 
-    def add_to_cart(self, item_id: str, quantity: int = 1, max_retries: Optional[int] = None, retry_delay: Optional[float] = None) -> Tuple[bool, str, bool]:
+    def add_to_cart(self, item_id: str, quantity: int = 1, max_retries: Optional[int] = None, retry_delay: Optional[float] = None, abort_event: Optional[threading.Event] = None) -> Tuple[bool, str, bool]:
         """
         将商品快速加入购物车：
         - 遇到 503 / 502 / 429 访问繁忙 / 官网排队占位页 / 网络抖动：高频毫秒级迅速重试
@@ -2401,13 +2434,15 @@ class AutoOrderHook:
         ]
 
         for attempt in range(retries + 1):
+            if abort_event is not None and abort_event.is_set():
+                return False, "竞速双路已由另一路接管结束", False
             try:
                 if attempt > 0:
                     logger.info(f"[Auto-Order] 正在高频迅速重试加购 [{item_id}] (第 {attempt + 1}/{retries + 1} 次)...")
                 else:
                     logger.info(f"[Auto-Order] 正在加购商品 [{item_id}]...")
 
-                r = self.session.post(product_url, data=cart_data, timeout=8, allow_redirects=True)
+                r = self.session.post(product_url, data=cart_data, timeout=(2.5, 5.0), allow_redirects=True)
                 r_text = ""
                 if r.content:
                     try:
@@ -2465,14 +2500,28 @@ class AutoOrderHook:
                         return False, "加购未成功：官网持续繁忙 (503)", False
 
                 # 4. 关键防御：若响应停留在商品详情页 (且非 503 繁忙)，精准探查是否因前序请求已成功入车而导致重复加购被弹回
+                # 爆发期 /cart 自身也极易返回 503，因此使用高频快速重试 (_safe_request) 避免单次 503 误判而白白继续重复加购
                 if is_on_product_page:
                     try:
-                        cart_check_resp = self.session.get("https://www.dollyteria.com/cart", timeout=3)
+                        cart_check_resp = self._safe_request(
+                            "GET",
+                            "https://www.dollyteria.com/cart",
+                            max_retries=8,
+                            retry_delay=min(delay, 0.12),
+                            abort_event=abort_event,
+                            timeout=(2.5, 4.0),
+                        )
                         if cart_check_resp and cart_check_resp.status_code == 200:
                             cart_check_text = ""
-                            try:
-                                cart_check_text = cart_check_resp.content.decode("euc-jp", "ignore")
-                            except Exception:
+                            if cart_check_resp.content:
+                                try:
+                                    cart_check_text = cart_check_resp.content.decode("utf-8")
+                                except UnicodeDecodeError:
+                                    try:
+                                        cart_check_text = cart_check_resp.content.decode("euc-jp", "ignore")
+                                    except Exception:
+                                        cart_check_text = cart_check_resp.text
+                            else:
                                 cart_check_text = cart_check_resp.text
 
                             # 不可伪造特征：购物车中专属于该商品的专属删除按钮 name="cart_remove_{item_id}"
@@ -2520,7 +2569,7 @@ class AutoOrderHook:
 
         return False, "加购多次尝试未成功", False
 
-    def proceed_to_confirmation(self, payment_method: str = None) -> Tuple[bool, str, Optional[requests.Response]]:
+    def proceed_to_confirmation(self, payment_method: str = None, abort_event: Optional[threading.Event] = None) -> Tuple[bool, str, Optional[requests.Response]]:
         """
         推进结算流程并自动选择指定支付方式【代金引換 / 店頭支払 / 銀行振込】，直达下单前确认页面 (/cart/confirm)
         """
@@ -2559,7 +2608,9 @@ class AutoOrderHook:
                     "go-next": "次へ",
                 }
                 fast_action = cached.get("action_url") or "https://www.dollyteria.com/cart/shipping"
-                r_fast = self._safe_request("POST", fast_action, data=fast_payload, timeout=12, allow_redirects=True)
+                r_fast = self._safe_request("POST", fast_action, data=fast_payload, abort_event=abort_event, timeout=(2.5, 5.5), allow_redirects=True)
+                if abort_event is not None and abort_event.is_set():
+                    return False, "竞速双路已由另一路接管结束", None
                 if r_fast:
                     fast_text = r_fast.content.decode("utf-8", "ignore")
                     if "/cart/confirm" in (r_fast.url or "") or "ご購入内容の最終確認" in fast_text or "最終確認" in fast_text:
@@ -2570,7 +2621,7 @@ class AutoOrderHook:
                 self._shared_shipping_params = None
 
             # 1. 访问客户/结算入口 (/cart/customer)
-            r_cust = self._safe_request("GET", "https://www.dollyteria.com/cart/customer", timeout=10, allow_redirects=True)
+            r_cust = self._safe_request("GET", "https://www.dollyteria.com/cart/customer", abort_event=abort_event, timeout=(2.5, 5.0), allow_redirects=True)
             if not r_cust:
                 return False, "未能打开结算入口页面 (/cart/customer)", None
             text_cust = r_cust.content.decode("utf-8", "ignore")
@@ -2584,7 +2635,7 @@ class AutoOrderHook:
                     "email": self.username,
                     "password": self.password,
                     "login": "ログイン",
-                }, timeout=10, allow_redirects=True)
+                }, abort_event=abort_event, timeout=(2.5, 5.0), allow_redirects=True)
                 if not r_cust:
                     return False, "结算会员登录请求超时或官网繁忙", None
                 text_cust = r_cust.content.decode("utf-8", "ignore")
@@ -2611,10 +2662,10 @@ class AutoOrderHook:
                 r_ship = self._safe_request("POST", action, data={
                     "mode": "shipping-select",
                     "shipping-id": ship_id,
-                }, timeout=10, allow_redirects=True)
+                }, abort_event=abort_event, timeout=(2.5, 5.0), allow_redirects=True)
             else:
                 # 尝试直接访问 /cart/shipping?shipping_no=1
-                r_ship = self._safe_request("GET", "https://www.dollyteria.com/cart/shipping?shipping_no=1", timeout=10, allow_redirects=True)
+                r_ship = self._safe_request("GET", "https://www.dollyteria.com/cart/shipping?shipping_no=1", abort_event=abort_event, timeout=(2.5, 5.0), allow_redirects=True)
 
             if not r_ship:
                 return False, "地址选择未能正常响应", None
@@ -2708,7 +2759,7 @@ class AutoOrderHook:
                         self._shared_shipping_params = dict(cached_info)
 
             logger.info(f"正在提交【{target_method_name}】结算配置，直达下单前确认页 (/cart/confirm)...")
-            r_confirm = self._safe_request("POST", action_url, data=delivery_payload, timeout=12, allow_redirects=True)
+            r_confirm = self._safe_request("POST", action_url, data=delivery_payload, abort_event=abort_event, timeout=(2.5, 5.5), allow_redirects=True)
             if not r_confirm:
                 return False, "提交支付与配送方式配置遭遇网络/繁忙超时", None
             confirm_text = r_confirm.content.decode("utf-8", "ignore")
@@ -2730,7 +2781,8 @@ class AutoOrderHook:
         if not html_text:
             return "", False
         sold_out_markers = [
-            "在庫が不足", "在庫切れ", "売り切れ", "売切", "品切れ", "完売",
+            "在庫が不足", "在庫切れ", "在庫数が0", "在庫数が 0", "在庫がありません",
+            "売り切れ", "売切", "品切れ", "完売", "購入はできません",
             "sold out", "soldout", "販売期間外", "ご購入いただけません",
         ]
         empty_cart_markers = [
@@ -2862,7 +2914,7 @@ class AutoOrderHook:
         except Exception as e:
             logger.debug(f"[Auto-Order] 清理购物车时异常: {e}")
 
-    def execute_checkout(self, item_id: str, item_title: str = "", dry_run: bool = None, clear_after_dry_run: bool = True, payment_method: str = None, probe_recaptcha: bool = False) -> Dict:
+    def execute_checkout(self, item_id: str, item_title: str = "", dry_run: bool = None, clear_after_dry_run: bool = True, payment_method: str = None, probe_recaptcha: bool = False, abort_event: Optional[threading.Event] = None, race_lane: int = 0) -> Dict:
         """
         完整下单流水线：
         登录 -> 加购 (带 503 迅速微重试直至售罄) -> 地址/配送 -> 选中指定支付方式 -> 直达最终确认页 -> [Dry-Run 安全拦截 / 真实下单]
@@ -2870,6 +2922,7 @@ class AutoOrderHook:
         is_dry = self.dry_run if dry_run is None else dry_run
         method = payment_method or self.payment_method or "cod"
         item_id = str(item_id).strip()
+        lane_tag = f" [竞速路#{race_lane}]" if race_lane > 0 else ""
         t0 = time.time()
         steps_log = []
         self._sync_browser_fingerprint_headers()
@@ -2880,12 +2933,13 @@ class AutoOrderHook:
             target_name = "店頭支払"
         else:
             target_name = "代金引換"
-        logger.info(f"⚡ [Auto-Order 启动] 目标商品 [{item_id}] (指定支付: 【{target_name}】, 模式: {'🛡️ Dry-Run 仿真测试' if is_dry else '🚨 真实下单模式'})")
-        steps_log.append(f"启动自动下单流水线 (指定支付: 【{target_name}】, 模式: {'Dry-Run 仿真' if is_dry else '真实下单'})")
+        logger.info(f"⚡ [Auto-Order 启动]{lane_tag} 目标商品 [{item_id}] (指定支付: 【{target_name}】, 模式: {'🛡️ Dry-Run 仿真测试' if is_dry else '🚨 真实下单模式'})")
+        steps_log.append(f"启动自动下单流水线{lane_tag} (指定支付: 【{target_name}】, 模式: {'Dry-Run 仿真' if is_dry else '真实下单'})")
 
         # 真实下单模式或 Dry-Run 开启风控探针时，在加购与推进结算的同时，并行启动 reCAPTCHA v3 令牌预取，实现确认页 0 等待
         token_box = {"token": "", "issued_at": 0.0}
         used_tokens: List[str] = []
+        entered_final_stage = False
         AutoOrderHook._begin_active_checkout()
         token_thread: Optional[threading.Thread] = None
         if not is_dry or probe_recaptcha:
@@ -2922,8 +2976,19 @@ class AutoOrderHook:
             else:
                 steps_log.append("官网会员登录: 已就绪 (Session 保持中)")
 
-            # 2. 秒级加购 (带 503 迅速高频重试，直至售罄)
-            ok, msg, is_sold_out = self.add_to_cart(item_id)
+            # 2. 秒级加购 (带 503 迅速高频重试，直至售罄或竞速另一路熔断)
+            ok, msg, is_sold_out = self.add_to_cart(item_id, abort_event=abort_event)
+            if abort_event is not None and abort_event.is_set() and not ok:
+                return {
+                    "success": False,
+                    "aborted": True,
+                    "step": "race_aborted",
+                    "dry_run": is_dry,
+                    "is_sold_out": False,
+                    "message": "双路竞速已由另一路率先完成或确认售罄，本路自动熔断退出",
+                    "steps_log": steps_log,
+                    "elapsed_sec": round(time.time() - t0, 2),
+                }
             steps_log.append(f"商品加购入车: {'成功' if ok else '失败 (' + msg + ')'}")
             if not ok:
                 return {
@@ -2936,11 +3001,26 @@ class AutoOrderHook:
                     "elapsed_sec": round(time.time() - t0, 2),
                 }
 
+            # 商品已入车，标记进入最终结算冲刺阶段，通知全部探测探针完全让路同 IP 配额
+            AutoOrderHook._begin_final_checkout_stage()
+            entered_final_stage = True
+
             # 3. 推进至结算并选择指定支付方式，直达确认页 (保持购物车状态支持最多 3 轮整链重试)
             ok, msg, confirm_resp = False, "", None
             confirm_sold_out = False
             for conf_attempt in range(3):
-                ok, msg, confirm_resp = self.proceed_to_confirmation(payment_method=method)
+                if abort_event is not None and abort_event.is_set():
+                    return {
+                        "success": False,
+                        "aborted": True,
+                        "step": "race_aborted",
+                        "dry_run": is_dry,
+                        "is_sold_out": False,
+                        "message": "双路竞速已由另一路率先完成或确认售罄，本路自动熔断退出",
+                        "steps_log": steps_log,
+                        "elapsed_sec": round(time.time() - t0, 2),
+                    }
+                ok, msg, confirm_resp = self.proceed_to_confirmation(payment_method=method, abort_event=abort_event)
                 if ok and confirm_resp:
                     break
                 if confirm_resp is not None:
@@ -3174,11 +3254,48 @@ class AutoOrderHook:
                 # 若 8 轮均未通过且商品未售罄，由外层「未售罄自动续抢机制」在下个巡检周期无缝接管，杜绝单线程死锁或中途耗时冷启动
                 max_recaptcha_attempts = min(8, max(4, self.standby_workers_count * 2))
                 provider = RecaptchaTokenProvider.get_instance()
+                soldout_kws = [
+                    "在庫が不足", "在庫数が0", "在庫数が 0", "在庫がありません",
+                    "売り切れ", "売切", "品切れ", "在庫切れ", "現在、商品はございません",
+                    "購入はできません", "ご購入いただけません",
+                ]
                 for submit_attempt in range(max_recaptcha_attempts):
-                    resp_complete = self._safe_request("POST", action_url, data=final_data, timeout=15, allow_redirects=True)
+                    if abort_event is not None and abort_event.is_set():
+                        return {
+                            "success": False,
+                            "aborted": True,
+                            "step": "race_aborted",
+                            "dry_run": False,
+                            "is_sold_out": False,
+                            "message": "双路竞速已由另一路率先完成或确认售罄，本路自动熔断退出",
+                            "steps_log": steps_log,
+                            "elapsed_sec": round(time.time() - t0, 2),
+                        }
+                    resp_complete = self._safe_request(
+                        "POST",
+                        action_url,
+                        data=final_data,
+                        abort_event=abort_event,
+                        timeout=(2.5, 5.5),
+                        allow_redirects=True,
+                    )
+                    if abort_event is not None and abort_event.is_set():
+                        return {
+                            "success": False,
+                            "aborted": True,
+                            "step": "race_aborted",
+                            "dry_run": False,
+                            "is_sold_out": False,
+                            "message": "双路竞速已由另一路率先完成或确认售罄，本路自动熔断退出",
+                            "steps_log": steps_log,
+                            "elapsed_sec": round(time.time() - t0, 2),
+                        }
                     if not resp_complete:
                         continue
-                    complete_text = resp_complete.content.decode("utf-8", "ignore")
+                    try:
+                        complete_text = resp_complete.content.decode("utf-8")
+                    except UnicodeDecodeError:
+                        complete_text = resp_complete.content.decode("euc-jp", "ignore")
                     success = "注文完了" in complete_text or "/cart/complete" in resp_complete.url
                     if success:
                         if final_data.get("recaptcha_token"):
@@ -3186,9 +3303,11 @@ class AutoOrderHook:
                         break
 
                     # 1. 优先检查商品是否已被他人抢先下单导致库存不足/售罄，若是立即终止，不浪费任何重试！
-                    soldout_kws = ["在庫が不足", "売り切れ", "売切", "品切れ", "在庫切れ", "現在、商品はございません"]
-                    if any(k in complete_text for k in soldout_kws):
-                        logger.warning("🛑 [Auto-Order] 确认页提示商品已售罄或已被抢购，智能熔断立即终止重试！")
+                    is_item_err_redirect = bool(resp_complete.url and "item_err=1" in resp_complete.url)
+                    if any(k in complete_text for k in soldout_kws) or is_item_err_redirect:
+                        logger.warning(
+                            f"🛑 [Auto-Order] 确认页提示商品 [{item_id}] 已售罄或库存归零 (URL: {resp_complete.url})，智能熔断立即终止重试！"
+                        )
                         is_sold_out_at_confirm = True
                         self.clear_cart()
                         break
@@ -3217,6 +3336,7 @@ class AutoOrderHook:
                     break
 
                 if not resp_complete:
+                    logger.warning(f"❌ [Auto-Order] 商品 [{item_id}] 最终下单提交遭遇网络超时或官网 503 持续繁忙 (耗时: {round(time.time() - t0, 2)}s)")
                     return {
                         "success": False,
                         "step": "final_submit",
@@ -3234,14 +3354,18 @@ class AutoOrderHook:
                         txt = el.get_text(" ", strip=True)
                         if txt and txt not in err_reasons and len(txt) < 200:
                             err_reasons.append(txt)
-                    soldout_kws = ["在庫が不足", "売り切れ", "売切", "品切れ", "在庫切れ", "現在、商品はございません"]
-                    if any(k in complete_text for k in soldout_kws):
+                    is_item_err_redirect = bool(resp_complete.url and "item_err=1" in resp_complete.url)
+                    if any(k in complete_text for k in soldout_kws) or is_item_err_redirect:
                         if not is_sold_out_at_confirm:
                             is_sold_out_at_confirm = True
                             self.clear_cart()
 
                 err_detail_str = f" ({' / '.join(err_reasons[:2])})" if err_reasons else (" (商品在最后结算瞬间已被他人抢先买走售罄)" if is_sold_out_at_confirm else "")
                 steps_log.append(f"最终订单提交: {'下单成功！' if success else '提交返回异常' + err_detail_str}")
+                if not success:
+                    logger.warning(
+                        f"❌ [Auto-Order] 商品 [{item_id}] 最终下单未确认成功 (URL: {resp_complete.url}, 耗时: {round(time.time() - t0, 2)}s){err_detail_str}"
+                    )
 
                 return {
                     "success": success,
@@ -3260,6 +3384,8 @@ class AutoOrderHook:
                     "payment_method": details.get("payment_method", target_name),
                 }
         finally:
+            if entered_final_stage:
+                AutoOrderHook._end_final_checkout_stage()
             AutoOrderHook._end_active_checkout()
             if token_thread is not None and token_thread.is_alive():
                 def _cleanup_inflight():
@@ -3270,11 +3396,12 @@ class AutoOrderHook:
             elif used_tokens:
                 RecaptchaTokenProvider.get_instance().release_tokens(list(used_tokens))
 
-    def on_item_matched(self, item: Dict, rule: Dict) -> Optional[Dict]:
+    def on_item_matched(self, item: Dict, rule: Dict, abort_event: Optional[threading.Event] = None, race_lane: int = 0) -> Optional[Dict]:
         """监控引擎命中商品时的自动加购与下单入口 (严格遵循 self.dry_run 配置)"""
         pid = item.get("id")
         title = item.get("title", "")
         price = item.get("price", 0)
+        lane_tag = f" [竞速路#{race_lane}]" if race_lane > 0 else ""
 
-        logger.info(f"🚀 [Auto-Order 触发] 规则 [{rule.get('name')}] 命中商品 [{pid}] {title} (￥{price}) (dry_run: {self.dry_run})")
-        return self.execute_checkout(item_id=pid, item_title=title, dry_run=self.dry_run)
+        logger.info(f"🚀 [Auto-Order 触发]{lane_tag} 规则 [{rule.get('name')}] 命中商品 [{pid}] {title} (￥{price}) (dry_run: {self.dry_run})")
+        return self.execute_checkout(item_id=pid, item_title=title, dry_run=self.dry_run, abort_event=abort_event, race_lane=race_lane)

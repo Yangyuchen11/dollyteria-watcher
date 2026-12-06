@@ -13,6 +13,12 @@ import threading
 import concurrent.futures
 from typing import List, Dict, Set, Optional, Tuple
 import requests
+from core.secrets import (
+    load_dotenv_files,
+    apply_env_secrets,
+    strip_env_secrets_for_save,
+    persist_secrets_from_config,
+)
 from core.scraper import DollyteriaScraper
 from core.archive_db import DollyteriaArchiveDB
 from core.archiver import DollyteriaArchiver
@@ -20,6 +26,8 @@ from notifiers.manager import NotifierManager
 from hooks.auto_order import AutoOrderHook
 
 logger = logging.getLogger("dollyteria.monitor")
+
+load_dotenv_files()
 
 DATA_DIR = os.environ.get("DATA_DIR", "").strip()
 if DATA_DIR:
@@ -102,6 +110,7 @@ DEFAULT_CONFIG = {
         "standby_workers": 2,
         "retry_delay_sec": 0.15,
         "max_retries": 35,
+        "dual_lane_race": True,
     },
     "quick_buy": {
         "enabled": False,
@@ -141,24 +150,44 @@ class TriProbeBurstEngine:
         self.session_b = self.monitor.scraper.create_probe_session()
         self.session_c = self.monitor.scraper.create_probe_session()
         self.session_d = self.monitor.scraper.create_probe_session()
+        self._sniper_sessions: List = [self.session_d]
+        self._matched_priority_rule_keys: Set[str] = set()
 
-    def get_priority_rule(self) -> Optional[Dict]:
-        """获取当前已启用且开启了「🎯 优先 (priority=True)」的唯一监控规则"""
+    def _rule_key(self, rule: Dict) -> str:
+        name = str(rule.get("name", "")).strip()
+        kws = ",".join(k.strip() for k in rule.get("keywords", []) if k.strip())
+        return f"{name}|{kws}"
+
+    def get_priority_rules(self) -> List[Dict]:
+        """获取当前所有已启用且开启了「🎯 优先 (priority=True)」的监控规则（支持复数优先规则并发狙击）"""
+        result = []
         for rule in self.monitor.config.get("watches", []):
             if rule.get("enabled", True) and rule.get("priority", False):
                 kws = [k.strip() for k in rule.get("keywords", []) if k.strip()]
                 if kws:
-                    return rule
-        return None
+                    result.append(rule)
+        return result
+
+    def get_priority_rule(self) -> Optional[Dict]:
+        """兼容接口：返回第一条已启用的优先监控规则"""
+        rules = self.get_priority_rules()
+        return rules[0] if rules else None
+
+    def _ensure_sniper_sessions(self, count: int) -> List:
+        target = max(1, min(4, int(count)))
+        while len(self._sniper_sessions) < target:
+            self._sniper_sessions.append(self.monitor.scraper.create_probe_session())
+        return self._sniper_sessions[:target]
 
     def prewarm_connections(self) -> int:
         """
-        在定点爆发前 3 秒并发预热探针 A/B/C(/D) 的底层 TCP + TLS 1.3 长连接，
+        在定点爆发前 3 秒并发预热探针 A/B/C 及全部活跃优先狙击探针 D1..Dn 的底层 TCP + TLS 1.3 长连接，
         确保整点启动时所有 Socket 均处于 Keep-Alive ESTABLISHED 热态。
         """
         sessions = [self.session_a, self.session_b, self.session_c]
-        if self.get_priority_rule() is not None:
-            sessions.append(self.session_d)
+        prio_rules = self.get_priority_rules()
+        if prio_rules:
+            sessions.extend(self._ensure_sniper_sessions(len(prio_rules)))
         warmed = 0
         threads = []
         results = []
@@ -205,16 +234,21 @@ class TriProbeBurstEngine:
         self._first_page_broken = False
         self._page1_cascade_ready = False
         self._sniper_matched_in_burst = False
+        self._matched_priority_rule_keys.clear()
         timeout_sec = float(self.monitor.config.get("schedule", {}).get("burst_probe_timeout_sec", 2.0))
 
         # 锁定爆发启动前的历史老商品基准快照 (用于精准判断大上新翻页何时见底)
         self.baseline_seen_ids = set(str(sid) for sid in self.monitor.state.get("seen_ids", []))
-        prio_rule = self.get_priority_rule()
-        d_desc = (
-            f"已激活！精准直击规则 [{prio_rule.get('name')}] (关键词: {', '.join(prio_rule.get('keywords', []))})"
-            if prio_rule
-            else "待命 (未开启优先规则，开启后实时激活)"
-        )
+        prio_rules = self.get_priority_rules()
+        sniper_count = max(1, min(4, len(prio_rules)))
+        self._ensure_sniper_sessions(sniper_count)
+        if prio_rules:
+            rule_summary = " / ".join(
+                f"[{r.get('name')}]({', '.join(r.get('keywords', []))})" for r in prio_rules
+            )
+            d_desc = f"已激活 {len(prio_rules)} 条优先规则 ({sniper_count} 路独立狙击并发): {rule_summary}"
+        else:
+            d_desc = "待命 (未开启优先规则，开启后实时激活)"
 
         logger.info(
             f"🚀 [四路协同探测] 启动爆发期极速探测引擎 (持续 {int(duration_sec)} 秒)！\n"
@@ -228,8 +262,17 @@ class TriProbeBurstEngine:
             threading.Thread(target=self._worker_a_heavy, name="BurstWorker_A_Full100", daemon=True),
             threading.Thread(target=self._worker_b_light, name="BurstWorker_B_Fast30", daemon=True),
             threading.Thread(target=self._worker_c_light, name="BurstWorker_C_Fast30", daemon=True),
-            threading.Thread(target=self._worker_d_sniper, name="BurstWorker_D_Sniper", daemon=True),
         ]
+        for slot_idx in range(sniper_count):
+            t_name = "BurstWorker_D_Sniper" if sniper_count == 1 else f"BurstWorker_D{slot_idx + 1}_Sniper"
+            self._threads.append(
+                threading.Thread(
+                    target=self._worker_d_sniper,
+                    kwargs={"slot_idx": slot_idx, "total_slots": sniper_count},
+                    name=t_name,
+                    daemon=True,
+                )
+            )
         for t in self._threads:
             t.start()
 
@@ -246,21 +289,38 @@ class TriProbeBurstEngine:
 
     def _yield_if_checkout_active(self, probe_name: str, initial_yield_sec: float = 3.5, throttle_sleep_sec: float = 1.5) -> bool:
         """
-        当有商品正在执行自动下单/结算冲刺时，采用「短避让 + 轻降频」策略：
-        - 冲刺起步前 initial_yield_sec (默认 3.5s) 内短暂暂停，把同 IP 连接配额与带宽全力让给加购与确认页提交；
-        - 若结算重试超过该窗口仍在继续，切换为降频护航 (每次微休眠 throttle_sleep_sec)，
-          既不长时间挤占结算带宽，也避免探针 B/D 休眠过久漏掉同批后续上新。
+        当有商品正在执行自动下单/结算冲刺时，按阶段让路同 IP 配额与带宽：
+        - 若已命中优先狙击目标，或任意商品已成功入车进入最终结算冲刺阶段 (is_final_checkout_active)，
+          探针全程完全暂停让路（单次最长保护上限 45s），将 100% 同 IP 连接与 WAF 配额让给下单通道；
+        - 其他普通加购冲刺起步前 initial_yield_sec 内短暂暂停，超过后降频护航。
         返回 True 表示收到停止信号应当退出循环。
         """
         if not AutoOrderHook.is_checkout_active():
             self._yield_log_times.pop(probe_name, None)
             return False
 
+        full_yield = self._sniper_matched_in_burst or AutoOrderHook.is_final_checkout_active()
         now = time.time()
         last_log = self._yield_log_times.get(probe_name, 0.0)
-        if now - last_log >= 4.0:
+        if now - last_log >= 5.0:
             self._yield_log_times[probe_name] = now
-            logger.info(f"🛡️ [{probe_name}-抢购让路] 检测到下单通道正在冲刺结算，探针短避让/轻降频以保障结算带宽...")
+            if full_yield:
+                logger.info(f"🛡️ [{probe_name}-全力让路] 优先目标/已入车订单正在冲刺最终结算，探针暂停抓页以释放 100% 同IP配额...")
+            else:
+                logger.info(f"🛡️ [{probe_name}-抢购让路] 检测到下单通道正在冲刺结算，探针短避让/轻降频以保障结算带宽...")
+
+        if full_yield:
+            t_full = time.time()
+            while (
+                AutoOrderHook.is_checkout_active()
+                and (self._sniper_matched_in_burst or AutoOrderHook.is_final_checkout_active())
+                and not self._stop_event.is_set()
+                and time.time() < self.burst_end_time
+                and (time.time() - t_full) < 45.0
+            ):
+                if self._stop_event.wait(timeout=0.10):
+                    return True
+            return self._stop_event.is_set()
 
         checkout_age = AutoOrderHook.get_active_checkout_age()
         if checkout_age < initial_yield_sec:
@@ -570,41 +630,60 @@ class TriProbeBurstEngine:
             if self._stop_event.wait(timeout=sleep_time):
                 break
 
-    def _worker_d_sniper(self):
+    def _worker_d_sniper(self, slot_idx: int = 0, total_slots: int = 1):
         """
-        探针 D：高优关键词直达狙击手 (Sniper Probe)
+        探针 D：高优关键词直达狙击手 (Sniper Probe，支持复数优先规则独立并发分片狙击)
         - 仅当存在已启用且开启「🎯 优先 (priority=True)」的监控规则时发起请求（若未开启则静默休眠 0 网络开销）
-        - 直接请求 /product-list/?keyword=...&order=newdate&available=1&num=30
-        - 绕开 /new 翻页拥堵，不论目标商品排在 /new 第 1 页、第 2 页还是第 5 页，第 1 次突破 503 即刻命中！
+        - 当开启多条优先规则时，每条优先规则分配独立 Session 与独立狙击线程互不阻塞；
+        - 某条优先规则命中进入结账后，仅暂停该条规则的直搜让路，其他尚未命中的优先规则继续极速狙击，确保多个心仪商品都能同步抢到！
         """
-        session_d = self.session_d
+        sessions = self._ensure_sniper_sessions(max(total_slots, slot_idx + 1))
+        session_d = sessions[slot_idx]
         session_d.headers.update(self.monitor.scraper.session.headers)
+        probe_label = "探针D" if total_slots == 1 else f"探针D{slot_idx + 1}"
         timeout_sec = float(self.monitor.config.get("schedule", {}).get("burst_probe_timeout_sec", 2.0))
         interval = float(self.monitor.config.get("schedule", {}).get("burst_interval_sec", 0.2))
+
+        # 多路狙击轻微错峰 (每路间隔 45ms)，避免瞬时同毫秒扎堆撞 503
+        if slot_idx > 0 and self._stop_event.wait(timeout=0.045 * slot_idx):
+            return
 
         q_idx = 0
         fail_streak_d = 0
         while not self._stop_event.is_set() and time.time() < self.burst_end_time:
-            prio_rule = self.get_priority_rule()
-            if not prio_rule:
-                # 当前未开启任何优先规则，静默待命不发任何网络请求
+            all_prio_rules = self.get_priority_rules()
+            if not all_prio_rules:
                 if self._stop_event.wait(timeout=0.30):
                     break
                 continue
 
-            if self._sniper_matched_in_burst and AutoOrderHook.is_checkout_active():
+            # 按 slot_idx 分片认领本线程负责的优先规则
+            my_rules = [r for i, r in enumerate(all_prio_rules) if (i % total_slots) == slot_idx]
+            if not my_rules:
+                if self._stop_event.wait(timeout=0.30):
+                    break
+                continue
+
+            # 过滤出本槽位尚未命中的优先规则；若本槽位全部优先规则均已命中且正在结账冲刺，则全力让路！
+            unmatched_rules = [r for r in my_rules if self._rule_key(r) not in self._matched_priority_rule_keys]
+            if not unmatched_rules and AutoOrderHook.is_checkout_active():
                 now = time.time()
-                last_log = self._yield_log_times.get("探针D-命中休眠", 0.0)
+                log_key = f"{probe_label}-命中休眠"
+                last_log = self._yield_log_times.get(log_key, 0.0)
                 if now - last_log >= 5.0:
-                    self._yield_log_times["探针D-命中休眠"] = now
-                    logger.info("🛡️ [探针D-全力让路] 优先目标已命中且正在结账冲刺，探针D暂停直搜以将全部同IP配额让给下单通道...")
+                    self._yield_log_times[log_key] = now
+                    logger.info(f"🛡️ [{probe_label}-全力让路] 本路优先目标已命中且正在结账冲刺，暂停直搜以将同IP配额让给下单通道...")
                 if self._stop_event.wait(timeout=0.25):
                     break
                 continue
 
-            if self._yield_if_checkout_active("探针D", initial_yield_sec=6.0, throttle_sleep_sec=1.8):
-                break
+            # 若本槽位还有未命中的优先规则，即使其他规则正在结账，也仅做轻度让路(不阻塞抢另一件目标)
+            if not unmatched_rules:
+                if self._yield_if_checkout_active(probe_label, initial_yield_sec=6.0, throttle_sleep_sec=1.8):
+                    break
 
+            active_pool = unmatched_rules if unmatched_rules else my_rules
+            prio_rule = active_pool[q_idx % len(active_pool)]
             keywords = [k.strip() for k in prio_rule.get("keywords", []) if k.strip()]
             if not keywords:
                 if self._stop_event.wait(timeout=0.30):
@@ -617,29 +696,31 @@ class TriProbeBurstEngine:
             else:
                 queries = keywords
 
-            kw_query = queries[q_idx % len(queries)]
+            kw_query = queries[(q_idx // max(1, len(active_pool))) % len(queries)]
             q_idx += 1
             rule_name = prio_rule.get("name", kw_query)
+            r_key = self._rule_key(prio_rule)
 
             t0 = time.time()
             had_error_d = False
             try:
-                logger.info(f"🎯 [探针D-优先狙击] 正在直搜优先规则 [{rule_name}] 关键词 [{kw_query}] (30件/页, timeout={timeout_sec}s)...")
+                logger.info(f"🎯 [{probe_label}-优先狙击] 正在直搜优先规则 [{rule_name}] 关键词 [{kw_query}] (30件/页, timeout={timeout_sec}s)...")
                 items = self.monitor.scraper.search_products(
                     keyword=kw_query, num=30, page=1, in_stock_only=True,
                     timeout=timeout_sec, session=session_d, max_retries=0
                 )
                 if items is not None and not self.monitor.scraper.last_fetch_failed:
-                    logger.info(f"✅ [探针D-优先狙击] 关键词 [{kw_query}] 抓取成功: 获取 {len(items)} 条候选商品")
+                    logger.info(f"✅ [{probe_label}-优先狙击] 关键词 [{kw_query}] 抓取成功: 获取 {len(items)} 条候选商品")
                     if items:
-                        d_matches = self.monitor.process_stream_items(items, source_tag=f"探针D-优先狙击[{rule_name}]", is_burst=True)
+                        d_matches = self.monitor.process_stream_items(items, source_tag=f"{probe_label}-优先狙击[{rule_name}]", is_burst=True)
                         if d_matches:
                             self._sniper_matched_in_burst = True
+                            self._matched_priority_rule_keys.add(r_key)
                 else:
-                    logger.debug(f"⚠️ [探针D-优先狙击] 关键词 [{kw_query}] 遇繁忙/超时，准备下一轮...")
+                    logger.debug(f"⚠️ [{probe_label}-优先狙击] 关键词 [{kw_query}] 遇繁忙/超时，准备下一轮...")
                     had_error_d = True
             except Exception as e:
-                logger.debug(f"⚠️ [探针D] 请求异常: {e}")
+                logger.debug(f"⚠️ [{probe_label}] 请求异常: {e}")
                 had_error_d = True
 
             if had_error_d:
@@ -652,7 +733,8 @@ class TriProbeBurstEngine:
             else:
                 fail_streak_d = 0
                 elapsed = time.time() - t0
-                effective_interval = max(0.65, interval) if self._sniper_matched_in_burst else interval
+                rule_already_hit = r_key in self._matched_priority_rule_keys
+                effective_interval = max(0.65, interval) if rule_already_hit else interval
                 sleep_time = max(0.05, effective_interval - elapsed)
 
             if self._stop_event.wait(timeout=sleep_time):
@@ -667,8 +749,9 @@ class DollyteriaMonitor:
         self.config = self._load_config()
         self.state = self._load_state()
 
-        self.notifier = NotifierManager(self.config)
-        ao_cfg = self.config.get("auto_order", {})
+        effective_cfg = apply_env_secrets(self.config)
+        self.notifier = NotifierManager(effective_cfg)
+        ao_cfg = effective_cfg.get("auto_order", {})
         self.auto_order = AutoOrderHook(
             username=ao_cfg.get("username", ""),
             password=ao_cfg.get("password", ""),
@@ -698,8 +781,8 @@ class DollyteriaMonitor:
         # 三路协同并发爆发探测引擎 (A:100件保底 | B:30件先锋 | C:30件交替)
         self._burst_engine = TriProbeBurstEngine(self)
 
-        # 异步非阻塞下单常驻线程池 (抓取与抢购彻底解耦)
-        max_workers = int(ao_cfg.get("max_workers", 6))
+        # 异步非阻塞下单常驻线程池 (抓取与抢购彻底解耦，确保复数优先规则与双路竞速互不饥饿)
+        max_workers = max(8, int(ao_cfg.get("max_workers", 6)))
         self._order_executor = concurrent.futures.ThreadPoolExecutor(max_workers=max_workers, thread_name_prefix="AutoOrderWorker")
 
         # 若配置了账号密码，系统启动时在后台自动预登录并保持会话与备用池
@@ -712,28 +795,20 @@ class DollyteriaMonitor:
 
     def _normalize_watch_priorities(self, cfg: Dict):
         """
-        确保监控规则中的「🎯 优先 (priority)」开关满足全局唯一互斥约束：
+        规范化监控规则中的「🎯 优先 (priority)」开关（支持复数优先规则独立并发狙击与同时购买）：
         - 未启用的规则 (enabled=False) 自动取消 priority
-        - 全站最多只允许 1 条已启用规则同时保持 priority=True
+        - 允许同时开启多条已启用规则的 priority=True
         """
         watches = cfg.get("watches", [])
         if not isinstance(watches, list):
             return
-        found_priority = False
         for rule in watches:
             if not isinstance(rule, dict):
                 continue
             if not rule.get("enabled", True):
                 rule["priority"] = False
-                continue
-            if bool(rule.get("priority", False)):
-                if not found_priority:
-                    rule["priority"] = True
-                    found_priority = True
-                else:
-                    rule["priority"] = False
             else:
-                rule["priority"] = False
+                rule["priority"] = bool(rule.get("priority", False))
 
     def _load_config(self) -> Dict:
         if os.path.exists(CONFIG_PATH):
@@ -766,9 +841,10 @@ class DollyteriaMonitor:
 
     def _save_config(self, cfg: Optional[Dict] = None):
         cfg = cfg or self.config
+        safe_cfg = strip_env_secrets_for_save(cfg)
         try:
             with open(CONFIG_PATH, "w", encoding="utf-8") as f:
-                json.dump(cfg, f, ensure_ascii=False, indent=2)
+                json.dump(safe_cfg, f, ensure_ascii=False, indent=2)
         except Exception as e:
             logger.error(f"保存配置文件失败: {e}")
 
@@ -855,12 +931,15 @@ class DollyteriaMonitor:
                 logger.error(f"保存状态文件失败: {e}")
 
     def update_config(self, new_cfg: Dict):
-        """更新配置并同步组件"""
+        """更新配置并同步组件（敏感凭据自动持久化至本机/云端 .env，绝不写入 config.json）"""
         self._normalize_watch_priorities(new_cfg)
-        self.config = new_cfg
-        self._save_config(new_cfg)
-        self.notifier.update_config(new_cfg.get("notifications", {}))
-        ao_cfg = new_cfg.get("auto_order", {})
+        persist_secrets_from_config(new_cfg)
+        safe_cfg = strip_env_secrets_for_save(new_cfg)
+        self.config = safe_cfg
+        self._save_config(safe_cfg)
+        effective_cfg = apply_env_secrets(safe_cfg)
+        self.notifier.update_config(effective_cfg.get("notifications", {}))
+        ao_cfg = effective_cfg.get("auto_order", {})
         self.auto_order.username = ao_cfg.get("username", "")
         self.auto_order.password = ao_cfg.get("password", "")
         self.auto_order.dry_run = ao_cfg.get("dry_run", False)
@@ -1031,88 +1110,171 @@ class DollyteriaMonitor:
         """
         多线程并发抢购不同商品 (异步非阻塞流水线)：
         order_tasks: [(item, rule), ...]
-        每个商品获取一个独立的 Worker (独立 Session/Cookie) 在独立线程中并发抢购，
-        遇到 503 迅速微重试直到售罄，各商品互不阻塞。
+        - 不同商品各自使用完全独立的 Worker (独立 Session/Cookie 互不冲突) 并发同时抢购；
+        - 开启「双路错峰双保险竞速 (dual_lane_race)」的优先规则商品（真实下单模式），
+          将为该商品启动 2 路独立 Session 错峰 (200ms) 双保险竞速，并共享一个熔断 Event：
+          任意一路下单成功或确认售罄立即熔断另一路，防单路撞上服务端长排队卡死！
         wait_completion: 默认为 False，即提交至常驻线程池后立即返回，让主监控/抓取线程毫无阻碍地继续发起下一轮 /new 抓取！
         """
         if not order_tasks:
             return
 
-        def _worker_task(item: Dict, rule: Dict):
-            worker = None
-            try:
-                worker = self.auto_order.get_worker()
-                logger.info(f"⚡ [多线程抢购启动] 线程 [{threading.current_thread().name}] 开始抢购商品 [{item.get('id')}] {item.get('title', '')}...")
-                order_res = worker.on_item_matched(item, rule)
-                pid = str(item.get("id", "")).strip()
+        dual_lane_enabled = bool(self.config.get("auto_order", {}).get("dual_lane_race", True))
 
-                # 记录购买与抢购历史
-                if order_res:
+        def _finalize_order_result(item: Dict, rule: Dict, order_res: Optional[Dict]):
+            pid = str(item.get("id", "")).strip()
+            # 记录购买与抢购历史
+            if order_res:
+                try:
+                    order_rec = self.archive_db.record_order(
+                        item=item,
+                        rule_name=rule.get("name", "监控规则"),
+                        trigger_type="auto",
+                        order_res=order_res,
+                    )
+                    for listener in list(getattr(self.notifier, "listeners", [])):
+                        try:
+                            listener({"type": "order_recorded", "order": order_rec})
+                        except Exception:
+                            pass
+                except Exception as e:
+                    logger.error(f"写入自动下单购买记录异常: {e}")
+            if order_res and (
+                (order_res.get("success") and not order_res.get("dry_run"))
+                or order_res.get("is_sold_out")
+            ):
+                with self._reorder_lock:
+                    self._pending_reorders.pop(pid, None)
+                    self._reorder_attempt_counts.pop(pid, None)
+                if pid:
                     try:
-                        order_rec = self.archive_db.record_order(
-                            item=item,
-                            rule_name=rule.get("name", "监控规则"),
-                            trigger_type="auto",
-                            order_res=order_res,
-                        )
+                        self.archive_db.mark_sold_out(pid)
+                        for h in self.state.get("history", []):
+                            if str(h.get("id", "")) == pid:
+                                h["is_in_stock"] = False
                         for listener in list(getattr(self.notifier, "listeners", [])):
                             try:
-                                listener({"type": "order_recorded", "order": order_rec})
+                                listener({"type": "item_sold_out", "item_id": pid})
                             except Exception:
                                 pass
                     except Exception as e:
-                        logger.error(f"写入自动下单购买记录异常: {e}")
-                if order_res and (
-                    (order_res.get("success") and not order_res.get("dry_run"))
-                    or order_res.get("is_sold_out")
-                ):
+                        logger.debug(f"同步商品 [{pid}] 售罄状态异常: {e}")
+            elif order_res and not order_res.get("success") and not order_res.get("is_sold_out") and not order_res.get("aborted"):
+                # 本轮抢购重试耗尽，但官网尚未售罄 (如 503 持续时间超过了 max_retries 或瞬时网络抖动)
+                # 自动加入无限续抢队列，下一轮巡检只要该商品仍在库，将不设上限无限次自动继续尝试购买！
+                if pid:
                     with self._reorder_lock:
-                        self._pending_reorders.pop(pid, None)
-                        self._reorder_attempt_counts.pop(pid, None)
-                    if pid:
-                        try:
-                            self.archive_db.mark_sold_out(pid)
-                            for h in self.state.get("history", []):
-                                if str(h.get("id", "")) == pid:
-                                    h["is_in_stock"] = False
-                            for listener in list(getattr(self.notifier, "listeners", [])):
-                                try:
-                                    listener({"type": "item_sold_out", "item_id": pid})
-                                except Exception:
-                                    pass
-                        except Exception as e:
-                            logger.debug(f"同步商品 [{pid}] 售罄状态异常: {e}")
-                elif order_res and not order_res.get("success") and not order_res.get("is_sold_out"):
-                    # 本轮抢购重试耗尽，但官网尚未售罄 (如 503 持续时间超过了 max_retries 或瞬时网络抖动)
-                    # 自动加入无限续抢队列，下一轮巡检只要该商品仍在库，将不设上限无限次自动继续尝试购买！
-                    if pid:
-                        with self._reorder_lock:
-                            count = self._reorder_attempt_counts.get(pid, 0) + 1
-                            self._reorder_attempt_counts[pid] = count
-                            self._pending_reorders[pid] = {
-                                "item": item,
-                                "rule": rule,
-                                "attempts": count,
-                                "last_failed_at": time.time(),
-                            }
-                            logger.warning(
-                                f"🔁 [Auto-Order 无限续抢机制] 商品 [{pid}] 本轮重试耗尽但官网尚未售罄！"
-                                f"已自动加入续抢待命队列 (累计续抢轮次: 第 {count} 轮)，不设上限无限次自动续抢，直至抢购成功或官方售罄！"
+                        count = self._reorder_attempt_counts.get(pid, 0) + 1
+                        self._reorder_attempt_counts[pid] = count
+                        self._pending_reorders[pid] = {
+                            "item": item,
+                            "rule": rule,
+                            "attempts": count,
+                            "last_failed_at": time.time(),
+                        }
+                        logger.warning(
+                            f"🔁 [Auto-Order 无限续抢机制] 商品 [{pid}] 本轮重试耗尽但官网尚未售罄！"
+                            f"已自动加入续抢待命队列 (累计续抢轮次: 第 {count} 轮)，不设上限无限次自动续抢，直至抢购成功或官方售罄！"
+                        )
+                    # 无缝立即续抢调度：冷却后立即在后台自主发起下一轮冲刺，绝不干等 15 分钟巡检！
+                    self._spawn_immediate_reorder(item, rule, count)
+            if order_res and order_res.get("success"):
+                try:
+                    self.notifier.dispatch_order_success(item=item, order_result=order_res, rule=rule)
+                except Exception as e:
+                    logger.error(f"分发下单成功通知异常: {e}")
+
+        def _worker_task(item: Dict, rule: Dict):
+            pid = str(item.get("id", "")).strip()
+            use_dual_race = (
+                dual_lane_enabled
+                and bool(rule.get("priority", False))
+                and not self.auto_order.dry_run
+            )
+
+            if not use_dual_race:
+                worker = None
+                try:
+                    worker = self.auto_order.get_worker()
+                    logger.info(f"⚡ [多线程抢购启动] 线程 [{threading.current_thread().name}] 开始抢购商品 [{pid}] {item.get('title', '')}...")
+                    order_res = worker.on_item_matched(item, rule)
+                    _finalize_order_result(item, rule, order_res)
+                    return item.get("id"), order_res
+                except Exception as e:
+                    logger.error(f"商品 [{pid}] 抢购线程执行异常: {e}", exc_info=True)
+                    return item.get("id"), {"success": False, "message": str(e)}
+                finally:
+                    if worker:
+                        self.auto_order.release_worker(worker)
+
+            # 2 路错峰双保险竞速（带共享成功/售罄熔断）
+            race_stop_event = threading.Event()
+            lane_results: List[Optional[Dict]] = [None, None]
+            result_lock = threading.Lock()
+
+            logger.info(
+                f"🏎️⚡ [双路错峰竞速启动] 优先规则 [{rule.get('name', '')}] 命中商品 [{pid}] {item.get('title', '')}，"
+                f"启动 2 路独立会话错峰 (200ms) 双保险竞速（共享成功/售罄瞬时熔断）！"
+            )
+
+            def _run_lane(lane_idx: int, stagger_sec: float):
+                if stagger_sec > 0 and race_stop_event.wait(timeout=stagger_sec):
+                    return
+                lane_worker = None
+                try:
+                    lane_worker = self.auto_order.get_worker()
+                    res = lane_worker.on_item_matched(
+                        item,
+                        rule,
+                        abort_event=race_stop_event,
+                        race_lane=lane_idx + 1,
+                    )
+                    with result_lock:
+                        lane_results[lane_idx] = res
+                    if res and (res.get("success") or res.get("is_sold_out")):
+                        if not race_stop_event.is_set():
+                            reason_txt = "下单成功" if res.get("success") else "确认官方售罄"
+                            logger.info(
+                                f"🏁 [双路竞速熔断] 商品 [{pid}] 竞速路#{lane_idx + 1} 已率先{reason_txt}，立即熔断另一路并发通道！"
                             )
-                        # 无缝立即续抢调度：冷却 2 秒后立即在后台自主发起下一轮冲刺，绝不干等 15 分钟巡检！
-                        self._spawn_immediate_reorder(item, rule, count)
-                if order_res and order_res.get("success"):
-                    try:
-                        self.notifier.dispatch_order_success(item=item, order_result=order_res, rule=rule)
-                    except Exception as e:
-                        logger.error(f"分发下单成功通知异常: {e}")
-                return item.get("id"), order_res
-            except Exception as e:
-                logger.error(f"商品 [{item.get('id')}] 抢购线程执行异常: {e}", exc_info=True)
-                return item.get("id"), {"success": False, "message": str(e)}
-            finally:
-                if worker:
-                    self.auto_order.release_worker(worker)
+                            race_stop_event.set()
+                except Exception as e:
+                    logger.error(f"商品 [{pid}] 竞速路#{lane_idx + 1} 执行异常: {e}", exc_info=True)
+                    with result_lock:
+                        lane_results[lane_idx] = {"success": False, "message": str(e)}
+                finally:
+                    if lane_worker:
+                        self.auto_order.release_worker(lane_worker)
+
+            t1 = threading.Thread(target=_run_lane, args=(0, 0.0), name=f"RaceLane1_{pid}", daemon=True)
+            t2 = threading.Thread(target=_run_lane, args=(1, 0.20), name=f"RaceLane2_{pid}", daemon=True)
+            t1.start()
+            t2.start()
+            t1.join()
+            t2.join()
+
+            # 从双路结果中合并选出唯一权威结论 (成功 > 明确售罄 > 非熔断失败 > 兜底)
+            valid_results = [r for r in lane_results if isinstance(r, dict)]
+            chosen_res: Optional[Dict] = None
+            for r in valid_results:
+                if r.get("success"):
+                    chosen_res = r
+                    break
+            if chosen_res is None:
+                for r in valid_results:
+                    if r.get("is_sold_out"):
+                        chosen_res = r
+                        break
+            if chosen_res is None:
+                for r in valid_results:
+                    if not r.get("aborted"):
+                        chosen_res = r
+                        break
+            if chosen_res is None and valid_results:
+                chosen_res = valid_results[0]
+
+            _finalize_order_result(item, rule, chosen_res)
+            return item.get("id"), chosen_res
 
         logger.info(f"⚡⚡⚡ [多商品并发抢购] 触发 {len(order_tasks)} 件不同商品的多线程并发抢购 (异步非阻塞流水线)！")
         futures = [self._order_executor.submit(_worker_task, item, rule) for item, rule in order_tasks]

@@ -33,3 +33,6 @@ env/
 Thumbs.db
 scratch/
 run.bat
+.env
+.env.*
+!.env.example

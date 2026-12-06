@@ -30,15 +30,15 @@
     "desktop_enabled": true,
     "discord": {
       "enabled": false,
-      "webhook_url": "https://discord.com/api/webhooks/YOUR_WEBHOOK_URL"
+      "webhook_url": ""
     },
     "email": {
       "enabled": false,
       "smtp_host": "smtp.gmail.com",
       "smtp_port": 587,
-      "smtp_user": "your_email@gmail.com",
-      "smtp_password": "your_16_digit_app_password",
-      "receiver_email": "your_email@gmail.com",
+      "smtp_user": "",
+      "smtp_password": "",
+      "receiver_email": "",
       "use_ssl": false
     },
     "line": {
@@ -50,8 +50,8 @@
     "enabled": false,
     "dry_run": false,
     "payment_method": "cod",
-    "username": "your_dollyteria_email@gmail.com",
-    "password": "your_dollyteria_password"
+    "username": "",
+    "password": ""
   },
   "web_password": ""
 }

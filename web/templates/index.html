@@ -664,11 +664,11 @@
                     <div class="form-row">
                         <div class="form-group col-6">
                             <label class="form-label">Dollyteria 官网登录邮箱</label>
-                            <input type="text" id="ao-username" class="form-control" placeholder="用于登录 dollyteria.com 的注册邮箱">
+                            <input type="text" id="ao-username" class="form-control" placeholder="推荐在 .env 中配置 DOLLYTERIA_USERNAME">
                         </div>
                         <div class="form-group col-6">
                             <label class="form-label">登录密码</label>
-                            <input type="password" id="ao-password" class="form-control" placeholder="密码 (保存在本地 config.json)">
+                            <input type="password" id="ao-password" class="form-control" placeholder="推荐在 .env 中配置 DOLLYTERIA_PASSWORD">
                         </div>
                     </div>
 
@@ -799,12 +799,22 @@
                         </div>
                         <div class="form-group col-6">
                             <label class="form-label">503 / 官网繁忙最大重试次数</label>
-                            <input type="number" id="ao-max-retries" class="form-control" value="35" min="5" max="100">
+                            <input type="number" id="ao-max-retries" class="form-control" value="35" min="5" max="500">
                             <span class="form-tip">中途若遇官方售罄将立即终止；建议 30 ~ 50 次 (约 5~8 秒)</span>
                         </div>
                     </div>
 
 
+
+                    <div class="form-row">
+                        <div class="form-group col-12">
+                            <label class="checkbox-label" style="display:flex;align-items:center;gap:8px;cursor:pointer;">
+                                <input type="checkbox" id="ao-dual-lane-race" checked>
+                                <span>🏎️ 开启「优先规则」2 路错峰双保险竞速（带共享成功/售罄瞬时熔断）</span>
+                            </label>
+                            <span class="form-tip">针对开启「🎯 优先」的目标商品，自动调度 2 个独立备用会话错峰 200ms 并行冲刺，防止单路撞上服务端长排队卡死；任一路成功或确认售罄即刻熔断另一路。支持复数优先规则互不冲突同时抢购。</span>
+                        </div>
+                    </div>
 
                     <div class="form-actions">
                         <button id="btn-save-auto-order" class="btn btn-primary">保存下单配置</button>

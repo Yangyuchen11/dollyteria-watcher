@@ -196,11 +196,16 @@ def create_app(monitor: DollyteriaMonitor, scheduler: DollyteriaScheduler) -> Fl
 
     @app.route("/api/config", methods=["GET", "POST"])
     def api_config():
+        from core.secrets import sanitize_config_for_api
         if request.method == "POST":
             data = request.json or {}
             monitor.update_config(data)
-            return jsonify({"status": "ok", "message": "配置已保存并生效"})
-        return jsonify(monitor.config)
+            return jsonify({
+                "status": "ok",
+                "message": "配置已保存并生效（敏感凭据已存入当前机器的 .env，未写入 config.json）",
+                "config": sanitize_config_for_api(monitor.config),
+            })
+        return jsonify(sanitize_config_for_api(monitor.config))
 
     @app.route("/api/check_now", methods=["POST"])
     def api_check_now():
@@ -425,8 +430,8 @@ def create_app(monitor: DollyteriaMonitor, scheduler: DollyteriaScheduler) -> Fl
     @app.route("/api/test_auto_order", methods=["POST"])
     def api_test_auto_order():
         data = request.json or {}
-        username = (data.get("username") or monitor.config.get("auto_order", {}).get("username") or "").strip()
-        password = (data.get("password") or monitor.config.get("auto_order", {}).get("password") or "").strip()
+        username = (data.get("username") or monitor.auto_order.username or monitor.config.get("auto_order", {}).get("username") or "").strip()
+        password = (data.get("password") or monitor.auto_order.password or monitor.config.get("auto_order", {}).get("password") or "").strip()
         raw_item = str(data.get("item_id") or "").strip()
 
         # 提取数字商品 ID
@@ -552,12 +557,12 @@ def create_app(monitor: DollyteriaMonitor, scheduler: DollyteriaScheduler) -> Fl
             }), 400
 
         ao_cfg = monitor.config.get("auto_order", {})
-        username = (ao_cfg.get("username") or "").strip()
-        password = (ao_cfg.get("password") or "").strip()
+        username = (monitor.auto_order.username or ao_cfg.get("username") or "").strip()
+        password = (monitor.auto_order.password or ao_cfg.get("password") or "").strip()
         if not username or not password:
             return jsonify({
                 "success": False,
-                "message": "未配置 Dollyteria 账号邮箱或密码，请先在【🛒 自动下单接口】填写登录凭据"
+                "message": "未配置 Dollyteria 账号邮箱或密码，请在 .env / 环境变量或【🛒 自动下单接口】中配置登录凭据"
             }), 400
 
         payment_method = (data.get("payment_method") or ao_cfg.get("payment_method", "cod")).strip()

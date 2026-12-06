@@ -5,15 +5,16 @@ services:
     restart: always
     ports:
       - "5000:5000"
+    env_file:
+      - .env
     environment:
       - TZ=Asia/Tokyo
       - PORT=5000
       - HOST=0.0.0.0
       - NO_BROWSER=1
       - DATA_DIR=/app/data
-      # 看板访问密码建议直接在 Web 界面【访问安全与密码】中设置并持久化保存
-      # 如需强制使用环境变量覆盖，可取消下方注释并填入 (可选):
-      # - WEB_PASSWORD=your_password_here
+      # 敏感凭据（DOLLYTERIA_USERNAME/PASSWORD、DISCORD_WEBHOOK_URL、SMTP_*、WEB_PASSWORD）
+      # 请在本机项目目录创建 .env 文件填入（参考 .env.example），切勿提交至 Git
     volumes:
       - dollyteria-data:/app/data # 挂载旧数据卷
 volumes:

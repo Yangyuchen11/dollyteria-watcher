@@ -11,6 +11,11 @@ import time
 import argparse
 import webbrowser
 import logging
+from core.secrets import load_dotenv_files
+
+# 最早加载本地或 DATA_DIR 下的 .env（不覆盖系统/容器已注入的环境变量）
+load_dotenv_files()
+
 from core.monitor import DollyteriaMonitor
 from core.scheduler import DollyteriaScheduler
 from web.app import create_app

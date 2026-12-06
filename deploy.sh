@@ -29,12 +29,27 @@ get_compose_cmd() {
     fi
 }
 
+check_env_file() {
+    if [ ! -f "$APP_DIR/.env" ]; then
+        if [ -f "$APP_DIR/.env.example" ]; then
+            cp "$APP_DIR/.env.example" "$APP_DIR/.env"
+            chmod 600 "$APP_DIR/.env" || true
+            echo "⚠️ 未检测到 .env 文件，已从 .env.example 自动创建空模板。"
+            echo "💡 请编辑 $APP_DIR/.env 填入您的账号密码与 Discord Webhook 后执行 bash deploy.sh restart 生效！"
+        else
+            touch "$APP_DIR/.env"
+            chmod 600 "$APP_DIR/.env" || true
+        fi
+    fi
+}
+
 action="${1:-start}"
 COMPOSE_CMD=$(get_compose_cmd)
 
 case "$action" in
     start|up)
         check_docker
+        check_env_file
         echo "🚀 正在启动 Dollyteria 上新监控服务..."
         mkdir -p "$APP_DIR/data"
         $COMPOSE_CMD up -d --build
@@ -64,6 +79,7 @@ case "$action" in
     update)
         echo "📥 正在拉取最新代码并热更新部署..."
         git pull || true
+        check_env_file
         $COMPOSE_CMD up -d --build
         echo "✅ 代码已更新并完成重新构建！"
         ;;

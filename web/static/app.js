@@ -100,6 +100,7 @@ const elements = {
     aoStandbyWorkers: document.getElementById('ao-standby-workers'),
     aoRetryDelay: document.getElementById('ao-retry-delay'),
     aoMaxRetries: document.getElementById('ao-max-retries'),
+    aoDualLaneRace: document.getElementById('ao-dual-lane-race'),
 
     // 档案库一键下单 (独立开关与仿真控制)
     quickBuyEnabled: document.getElementById('quick-buy-enabled'),
@@ -449,6 +450,11 @@ async function saveConfig(silent = false) {
             return;
         }
         const data = await res.json();
+        if (data.config) {
+            currentConfig = data.config;
+            populateNotifiersForm();
+            populateAutoOrderForm();
+        }
         if (!silent) showToast(data.message || '配置已保存', 'success');
         renderWatches();
         updateTopOrderModeIndicator();
@@ -688,20 +694,15 @@ function renderWatches() {
         chk.addEventListener('change', (e) => {
             const idx = parseInt(e.target.dataset.idx);
             const isChecked = e.target.checked;
-            if (isChecked) {
-                currentConfig.watches.forEach((r, i) => {
-                    r.priority = (i === idx);
-                });
-            } else {
-                currentConfig.watches[idx].priority = false;
-            }
+            currentConfig.watches[idx].priority = isChecked;
             saveConfig(true);
             renderWatches();
             const ruleName = currentConfig.watches[idx].name;
+            const totalPrio = currentConfig.watches.filter(r => r.enabled && r.priority).length;
             if (isChecked) {
-                showToast(`🎯 已将 [${ruleName}] 设为唯一【优先狙击】规则！爆发期将启用探针 D 直搜该规则关键词`, 'success');
+                showToast(`🎯 已开启 [${ruleName}] 的【优先狙击】模式！当前共 ${totalPrio} 条优先规则将独立并发狙击并互不冲突同时抢购`, 'success');
             } else {
-                showToast(`已取消 [${ruleName}] 的优先狙击模式`, 'info');
+                showToast(`已取消 [${ruleName}] 的优先狙击模式（当前剩余 ${totalPrio} 条优先规则）`, 'info');
             }
         });
     });
@@ -854,12 +855,16 @@ function updateDailySyncBadge() {
 // 通知表单同步
 function populateNotifiersForm() {
     const n = currentConfig?.notifications || {};
+    const envSecrets = currentConfig?._env_secrets || {};
     elements.notifSoundEnabled.checked = n.sound_enabled ?? true;
     elements.notifDesktopEnabled.checked = n.desktop_enabled ?? true;
 
     const discord = n.discord || {};
     elements.notifDiscordEnabled.checked = discord.enabled ?? false;
     elements.notifDiscordWebhook.value = discord.webhook_url || '';
+    if (envSecrets['notifications.discord.webhook_url']) {
+        elements.notifDiscordWebhook.placeholder = '✅ 已由环境变量 (DISCORD_WEBHOOK_URL) 配置，留空即可';
+    }
 
     const email = n.email || {};
     elements.notifEmailEnabled.checked = email.enabled ?? false;
@@ -868,13 +873,33 @@ function populateNotifiersForm() {
     elements.notifEmailUser.value = email.smtp_user || '';
     elements.notifEmailPwd.value = email.smtp_password || '';
     elements.notifEmailReceiver.value = email.receiver_email || '';
+    if (envSecrets['notifications.email.smtp_user']) {
+        elements.notifEmailUser.placeholder = '✅ 已由环境变量 (SMTP_USER) 配置，留空即可';
+    }
+    if (envSecrets['notifications.email.smtp_password']) {
+        elements.notifEmailPwd.placeholder = '✅ 已由环境变量 (SMTP_PASSWORD) 配置，留空即可';
+    }
+    if (envSecrets['notifications.email.receiver_email']) {
+        elements.notifEmailReceiver.placeholder = '✅ 已由环境变量 (SMTP_RECEIVER_EMAIL) 配置，留空即可';
+    }
 }
 
 // 自动下单表单同步
 function populateAutoOrderForm() {
     const ao = currentConfig?.auto_order || {};
-    if (elements.aoUsername) elements.aoUsername.value = ao.username || '';
-    if (elements.aoPassword) elements.aoPassword.value = ao.password || '';
+    const envSecrets = currentConfig?._env_secrets || {};
+    if (elements.aoUsername) {
+        elements.aoUsername.value = ao.username || '';
+        if (envSecrets['auto_order.username']) {
+            elements.aoUsername.placeholder = '✅ 已由环境变量 (DOLLYTERIA_USERNAME) 配置，留空即可';
+        }
+    }
+    if (elements.aoPassword) {
+        elements.aoPassword.value = ao.password || '';
+        if (envSecrets['auto_order.password']) {
+            elements.aoPassword.placeholder = '✅ 已由环境变量 (DOLLYTERIA_PASSWORD) 配置，留空即可';
+        }
+    }
     if (elements.aoEnabled) elements.aoEnabled.checked = Boolean(ao.enabled);
 
     const pm = ao.payment_method || 'cod';
@@ -894,6 +919,7 @@ function populateAutoOrderForm() {
     if (elements.aoStandbyWorkers) elements.aoStandbyWorkers.value = ao.standby_workers ?? 2;
     if (elements.aoRetryDelay) elements.aoRetryDelay.value = ao.retry_delay_sec ?? 0.15;
     if (elements.aoMaxRetries) elements.aoMaxRetries.value = ao.max_retries ?? 35;
+    if (elements.aoDualLaneRace) elements.aoDualLaneRace.checked = ao.dual_lane_race ?? true;
     updateAoModeBanner();
 }
 
@@ -1284,8 +1310,9 @@ function bindEvents() {
     if (elements.btnChanTestDiscord) {
         elements.btnChanTestDiscord.addEventListener('click', async () => {
             const webhookUrl = elements.notifDiscordWebhook?.value.trim() || '';
-            if (!webhookUrl) {
-                showToast('请先输入 Discord Webhook 网址', 'error');
+            const hasEnvWebhook = Boolean(currentConfig?._env_secrets?.['notifications.discord.webhook_url']);
+            if (!webhookUrl && !hasEnvWebhook) {
+                showToast('请先输入 Discord Webhook 网址或在 .env 中配置 DISCORD_WEBHOOK_URL', 'error');
                 return;
             }
             showToast('正在向 Discord 发送测试消息，请稍候...', 'info');
@@ -1315,9 +1342,12 @@ function bindEvents() {
             const pwd = elements.notifEmailPwd?.value.trim() || '';
             const port = parseInt(elements.notifEmailPort?.value) || 465;
             const receiver = elements.notifEmailReceiver?.value.trim() || user;
+            const envSecrets = currentConfig?._env_secrets || {};
+            const hasUser = Boolean(user || envSecrets['notifications.email.smtp_user']);
+            const hasPwd = Boolean(pwd || envSecrets['notifications.email.smtp_password']);
 
-            if (!host || !user || !pwd) {
-                showToast('请先填写完整 SMTP 服务器、邮箱账号和授权码', 'error');
+            if (!host || !hasUser || !hasPwd) {
+                showToast('请先填写完整 SMTP 服务器、邮箱账号和授权码（或在 .env 中配置）', 'error');
                 return;
             }
 
@@ -1474,7 +1504,8 @@ function bindEvents() {
                 max_workers: parseInt(elements.aoMaxWorkers?.value) || 6,
                 standby_workers: parseInt(elements.aoStandbyWorkers?.value) || 2,
                 retry_delay_sec: parseFloat(elements.aoRetryDelay?.value) || 0.15,
-                max_retries: parseInt(elements.aoMaxRetries?.value) || 35
+                max_retries: parseInt(elements.aoMaxRetries?.value) || 35,
+                dual_lane_race: elements.aoDualLaneRace ? elements.aoDualLaneRace.checked : true
             };
             if (elements.quickBuyEnabled) {
                 if (!currentConfig.quick_buy) currentConfig.quick_buy = {};
@@ -1531,8 +1562,11 @@ function bindEvents() {
         elements.btnTestDryRunOrder.addEventListener('click', async () => {
             const username = elements.aoUsername.value.trim();
             const password = elements.aoPassword.value.trim();
-            if (!username || !password) {
-                showToast('请先输入 Dollyteria 官网登录邮箱与密码', 'error');
+            const envSecrets = currentConfig?._env_secrets || {};
+            const hasUser = Boolean(username || envSecrets['auto_order.username']);
+            const hasPwd = Boolean(password || envSecrets['auto_order.password']);
+            if (!hasUser || !hasPwd) {
+                showToast('请先输入 Dollyteria 官网登录邮箱与密码（或在 .env 中配置）', 'error');
                 return;
             }
 

@@ -2762,7 +2762,9 @@ class AutoOrderHook:
         try:
             # 0. 极速直连通道：若当前会话/Worker 池此前已解析并缓存过同账号的配送与支付表单字段，
             #    直接 1 步 POST /cart/shipping 直达 /cart/confirm，跳过 GET /cart/customer 往返；
-            #    若服务端跳转未落到确认页（如登录过期或地址页变更），立即清空缓存并回退标准解析流程！
+            #    若服务端跳转落到 /cart/shipping 表单页，直接复用该响应继续解析提交；
+            #    若落到其他页面（如登录过期或地址页变更），立即清空缓存并回退标准解析流程！
+            prefetched_ship_resp: Optional[requests.Response] = None
             cached = self._cached_shipping_params
             if cached and "cart/shipping" in str(cached.get("action_url") or ""):
                 pay_map = cached.get("pay_options", {})
@@ -2787,78 +2789,98 @@ class AutoOrderHook:
                     if "/cart/confirm" in (r_fast.url or "") or "ご購入内容の最終確認" in fast_text or "最終確認" in fast_text:
                         logger.info(f"⚡ {self._log_prefix()} 极速直达最终确认页 (/cart/confirm)，跳过 /cart/customer 往返！支付方式: {target_method_name}")
                         return True, "已成功抵达下单前确认页面", r_fast
-                    is_item_err = bool(r_fast.url and "item_err=1" in r_fast.url)
-                    reason, is_sold_out = self._extract_cart_error_reason(fast_text)
-                    if is_sold_out or is_item_err:
-                        detail_suffix = f" ({reason})" if reason else ""
-                        return False, f"未正确跳转至确认页，当前页面: {r_fast.url}{detail_suffix}", r_fast
-                logger.debug(f"{self._log_prefix()} 极速直达未命中确认页，清除缓存并回退标准结算流程...")
-                self._cached_shipping_params = None
-                self._shared_shipping_params = None
-                if self._pool_owner is not None:
-                    self._pool_owner.update_shared_shipping_params(None)
+                    is_fast_shipping_form = (
+                        "cart/shipping" in (r_fast.url or "")
+                        and (
+                            'name="pay_procedure"' in fast_text
+                            or "name='pay_procedure'" in fast_text
+                            or "delivery[1][shipping_method]" in fast_text
+                        )
+                    )
+                    if is_fast_shipping_form:
+                        logger.debug(f"{self._log_prefix()} 极速直达已重定向上下文至 /cart/shipping，直接复用表单响应继续提交...")
+                        prefetched_ship_resp = r_fast
+                    else:
+                        is_item_err = bool(r_fast.url and "item_err=1" in r_fast.url)
+                        reason, is_sold_out = self._extract_cart_error_reason(fast_text)
+                        if is_sold_out or is_item_err:
+                            detail_suffix = f" ({reason})" if reason else ""
+                            return False, f"未正确跳转至确认页，当前页面: {r_fast.url}{detail_suffix}", r_fast
+                        logger.debug(f"{self._log_prefix()} 极速直达未命中确认页，清除缓存并回退标准结算流程...")
+                        self._cached_shipping_params = None
+                        self._shared_shipping_params = None
+                        if self._pool_owner is not None:
+                            self._pool_owner.update_shared_shipping_params(None)
+                else:
+                    logger.debug(f"{self._log_prefix()} 极速直达未命中确认页，清除缓存并回退标准结算流程...")
+                    self._cached_shipping_params = None
+                    self._shared_shipping_params = None
+                    if self._pool_owner is not None:
+                        self._pool_owner.update_shared_shipping_params(None)
 
-            # 1. 访问客户/结算入口 (/cart/customer)
-            r_cust = self._safe_request("GET", "https://www.dollyteria.com/cart/customer", abort_event=abort_event, timeout=(2.5, 5.0), allow_redirects=True)
-            if not r_cust:
-                return False, "未能打开结算入口页面 (/cart/customer)", None
-            text_cust = r_cust.content.decode("utf-8", "ignore")
-            soup_cust = BeautifulSoup(text_cust, "html.parser")
-
-            # 如果未登录，执行结算内登录
-            if soup_cust.find("input", {"name": "password"}):
-                logger.info(f"{self._log_prefix()} 正在进行结算会员登录...")
-                r_cust = self._safe_request("POST", "https://www.dollyteria.com/cart/customer", data={
-                    "mode": "memberlogin",
-                    "email": self.username,
-                    "password": self.password,
-                    "login": "ログイン",
-                }, abort_event=abort_event, timeout=(2.5, 5.0), allow_redirects=True)
+            if prefetched_ship_resp is not None:
+                r_ship = prefetched_ship_resp
+            else:
+                # 1. 访问客户/结算入口 (/cart/customer)
+                r_cust = self._safe_request("GET", "https://www.dollyteria.com/cart/customer", abort_event=abort_event, timeout=(2.5, 5.0), allow_redirects=True)
                 if not r_cust:
-                    return False, "结算会员登录请求超时或官网繁忙", None
+                    return False, "未能打开结算入口页面 (/cart/customer)", None
                 text_cust = r_cust.content.decode("utf-8", "ignore")
                 soup_cust = BeautifulSoup(text_cust, "html.parser")
 
-            cust_url = r_cust.url or ""
-            cust_reason, cust_sold_out = self._extract_cart_error_reason(text_cust)
-            cust_item_err = "item_err=1" in cust_url
-            cust_empty_cart = any(
-                m in text_cust for m in [
-                    "カートに商品が入っていません",
-                    "カートの中に商品はありません",
-                    "ショッピングカートに商品はありません",
-                    "カートは空",
-                ]
-            )
-            if cust_sold_out or cust_item_err or cust_empty_cart:
-                detail_suffix = f" ({cust_reason})" if cust_reason else ""
-                return False, f"结算入口页异常，当前页面: {cust_url}{detail_suffix}", r_cust
+                # 如果未登录，执行结算内登录
+                if soup_cust.find("input", {"name": "password"}):
+                    logger.info(f"{self._log_prefix()} 正在进行结算会员登录...")
+                    r_cust = self._safe_request("POST", "https://www.dollyteria.com/cart/customer", data={
+                        "mode": "memberlogin",
+                        "email": self.username,
+                        "password": self.password,
+                        "login": "ログイン",
+                    }, abort_event=abort_event, timeout=(2.5, 5.0), allow_redirects=True)
+                    if not r_cust:
+                        return False, "结算会员登录请求超时或官网繁忙", None
+                    text_cust = r_cust.content.decode("utf-8", "ignore")
+                    soup_cust = BeautifulSoup(text_cust, "html.parser")
 
-            # 2. 检查是否已在配送与支付方式选择页 (已登录常规场景下 GET /cart/customer 会直接 302 抵达 /cart/shipping 并返回支付表单)
-            shipping_select_form = soup_cust.find("form", action=lambda a: a and "shipping-list" in a)
-            has_pay_form_already = bool(
-                soup_cust.find("input", {"name": "pay_procedure"})
-                or soup_cust.find("select", {"name": "delivery[1][shipping_method]"})
-            )
-            if has_pay_form_already and not shipping_select_form:
-                logger.info(f"⚡ {self._log_prefix()} 结算入口已直达配送与支付表单页 (/cart/shipping)，跳过冗余地址跳转请求！")
-                r_ship = r_cust
-                text_ship = text_cust
-                soup_ship = soup_cust
-            elif shipping_select_form:
-                action = shipping_select_form.get("action")
-                ship_id = "99999999"
-                id_inp = shipping_select_form.find("input", {"name": "shipping-id"})
-                if id_inp and id_inp.get("value"):
-                    ship_id = id_inp.get("value")
-                logger.info(f"{self._log_prefix()} 正在选择收货地址 (默认收件人: {ship_id})...")
-                r_ship = self._safe_request("POST", action, data={
-                    "mode": "shipping-select",
-                    "shipping-id": ship_id,
-                }, abort_event=abort_event, timeout=(2.5, 5.0), allow_redirects=True)
-            else:
-                # 尝试直接访问 /cart/shipping?shipping_no=1
-                r_ship = self._safe_request("GET", "https://www.dollyteria.com/cart/shipping?shipping_no=1", abort_event=abort_event, timeout=(2.5, 5.0), allow_redirects=True)
+                # 2. 检查是否已在配送与支付方式选择页 (已登录常规场景下 GET /cart/customer 会直接 302 抵达 /cart/shipping 并返回支付表单)
+                shipping_select_form = soup_cust.find("form", action=lambda a: a and "shipping-list" in a)
+                has_pay_form_already = bool(
+                    soup_cust.find("input", {"name": "pay_procedure"})
+                    or soup_cust.find("select", {"name": "delivery[1][shipping_method]"})
+                )
+                if has_pay_form_already and not shipping_select_form:
+                    logger.info(f"⚡ {self._log_prefix()} 结算入口已直达配送与支付表单页 (/cart/shipping)，跳过冗余地址跳转请求！")
+                    r_ship = r_cust
+                    text_ship = text_cust
+                    soup_ship = soup_cust
+                elif shipping_select_form:
+                    action = shipping_select_form.get("action")
+                    ship_id = "99999999"
+                    id_inp = shipping_select_form.find("input", {"name": "shipping-id"})
+                    if id_inp and id_inp.get("value"):
+                        ship_id = id_inp.get("value")
+                    logger.info(f"{self._log_prefix()} 正在选择收货地址 (默认收件人: {ship_id})...")
+                    r_ship = self._safe_request("POST", action, data={
+                        "mode": "shipping-select",
+                        "shipping-id": ship_id,
+                    }, abort_event=abort_event, timeout=(2.5, 5.0), allow_redirects=True)
+                else:
+                    cust_url = r_cust.url or ""
+                    cust_reason, cust_sold_out = self._extract_cart_error_reason(text_cust)
+                    cust_item_err = "item_err=1" in cust_url
+                    cust_empty_cart = any(
+                        m in text_cust for m in [
+                            "カートに商品が入っていません",
+                            "カートの中に商品はありません",
+                            "ショッピングカートに商品はありません",
+                            "カートは空",
+                        ]
+                    )
+                    if cust_sold_out or cust_item_err or cust_empty_cart:
+                        detail_suffix = f" ({cust_reason})" if cust_reason else ""
+                        return False, f"结算入口页异常，当前页面: {cust_url}{detail_suffix}", r_cust
+                    # 尝试直接访问 /cart/shipping?shipping_no=1
+                    r_ship = self._safe_request("GET", "https://www.dollyteria.com/cart/shipping?shipping_no=1", abort_event=abort_event, timeout=(2.5, 5.0), allow_redirects=True)
 
             if not r_ship:
                 return False, "地址选择未能正常响应", None
@@ -2985,14 +3007,22 @@ class AutoOrderHook:
             "ショッピングカートに商品はありません",
             "カートは空",
         ]
-        lower_html = html_text.lower()
-        is_sold_out = any(m in html_text or m in lower_html for m in sold_out_markers)
-        is_empty_cart = any(m in html_text for m in empty_cart_markers)
+        is_shipping_form_page = (
+            'name="pay_procedure"' in html_text
+            or "name='pay_procedure'" in html_text
+            or "delivery[1][shipping_method]" in html_text
+        )
+        # 剔除 /cart/shipping 页面代金引换说明中的静态免责声明（「再購入までの間に売り切れ品切れとなる可能性」）
+        scan_html = (
+            html_text
+            .replace("再購入までの間に売り切れ品切れとなる可能性", "")
+            .replace("売り切れ品切れとなる可能性", "")
+        )
 
         snippet = ""
         try:
-            soup = BeautifulSoup(html_text, "html.parser")
-            for sel in (".error", ".err", ".error_msg", ".alert", ".attention", ".cart_error", ".message"):
+            soup = BeautifulSoup(scan_html, "html.parser")
+            for sel in (".error_status", ".form_error", ".error_msg", ".err_msg", ".error", ".err", ".alert", ".attention", ".cart_error", ".message"):
                 el = soup.select_one(sel)
                 if el:
                     txt = " ".join(el.get_text(" ", strip=True).split())
@@ -3001,6 +3031,15 @@ class AutoOrderHook:
                         break
         except Exception:
             pass
+
+        if is_shipping_form_page:
+            lower_snip = snippet.lower()
+            is_sold_out = bool(snippet and any(m in snippet or m in lower_snip for m in sold_out_markers))
+            is_empty_cart = bool(snippet and any(m in snippet for m in empty_cart_markers))
+        else:
+            lower_html = scan_html.lower()
+            is_sold_out = any(m in scan_html or m in lower_html for m in sold_out_markers)
+            is_empty_cart = any(m in scan_html for m in empty_cart_markers)
 
         if is_sold_out:
             return f"官网提示售罄/库存不足: {snippet}" if snippet else "官网提示售罄/库存不足", True

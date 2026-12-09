@@ -686,6 +686,83 @@ class TestLatencyAndPoolOptimizations(unittest.TestCase):
         self.assertTrue(all(len(t) == 200 for t in results))
         self.assertEqual(active_focus_count["max"], 1, "并发签发过程中 _focus_lock 必须串行保护到 grecaptcha.execute 结束")
 
+    def test_14_shipping_page_with_cod_soldout_disclaimer_not_false_soldout(self):
+        """验证 /cart/shipping 页面静态文案含「売り切れ品切れ」时绝不误判为售罄，且 fast-path 302 落回 /cart/shipping 可直接复用表单"""
+        real_shipping_html = """
+        <html><body>
+            <form action="https://www.dollyteria.com/cart/shipping" method="post">
+                <select name="delivery[1][shipping_list]"><option value="99999999" selected>自宅</option></select>
+                <select name="delivery[1][shipping_method]"><option value="1" selected>佐川急便</option></select>
+                <input type="radio" name="pay_procedure" id="pay8" value="8" /><label for="pay8">店頭支払</label>
+                <input type="radio" name="pay_procedure" id="pay3" value="3" /><label for="pay3">代金引換</label>
+                <p>※代金引換をお選びいただいたご注文は再度キャンセルとなりますのでご注意ください。<br />
+                再購入までの間に売り切れ品切れとなる可能性がございます。ご了承ください。</p>
+            </form>
+        </body></html>
+        """
+        confirm_html = "<html><body><h1>ご購入内容の最終確認</h1><input type='checkbox' name='policy_agree' /></body></html>"
+
+        # 先核验 _extract_cart_error_reason 对真实 /cart/shipping 免责文案不误判
+        hook_a = AutoOrderHook(username="u@example.com", password="pwd", dry_run=False, payment_method="store_pickup")
+        hook_a.is_logged_in = True
+        reason_text, is_so = hook_a._extract_cart_error_reason(real_shipping_html)
+        self.assertFalse(is_so, f"正常 /cart/shipping 免责文案不应触发售罄误判: {reason_text}")
+
+        # 子场景 A: 标准 GET /cart/customer -> 302 /cart/shipping 流程应成功到达 /cart/confirm
+        reqs_a = []
+
+        def mock_req_a(method, url, **kwargs):
+            reqs_a.append((method, url))
+            if method == "GET" and "/cart/customer" in url:
+                return _make_resp(200, "https://www.dollyteria.com/cart/shipping", real_shipping_html)
+            if method == "POST" and "/cart/shipping" in url:
+                return _make_resp(200, "https://www.dollyteria.com/cart/confirm", confirm_html)
+            return _make_resp(200)
+
+        hook_a.session.request = mock_req_a
+        ok_a, msg_a, _ = hook_a.proceed_to_confirmation("store_pickup")
+        self.assertTrue(ok_a, f"标准流程不应受免责文案影响: {msg_a}")
+        self.assertEqual([m for m, _ in reqs_a], ["GET", "POST"])
+
+        # 子场景 B: 未预置 /cart/customer 会话态的 Worker 走 fast-path POST /cart/shipping 被 302 到 /cart/shipping 时，
+        # 应直接复用该 /cart/shipping 表单响应再次 POST 直达 /cart/confirm，不发冗余 GET /cart/customer，且保留缓存
+        pool_hook = AutoOrderHook(username="u@example.com", password="pwd", dry_run=False, payment_method="store_pickup")
+        cached_params = {
+            "action_url": "https://www.dollyteria.com/cart/shipping",
+            "shippingCount": "1",
+            "shipping_list": "99999999",
+            "shipping_method": "1",
+            "pay_options": {"店頭支払": "8"},
+        }
+        pool_hook.update_shared_shipping_params(cached_params)
+        worker = AutoOrderHook(username="u@example.com", password="pwd", dry_run=False, payment_method="store_pickup")
+        worker.is_logged_in = True
+        worker._is_standby_worker = True
+        worker._pool_owner = pool_hook
+        worker._cached_shipping_params = dict(cached_params)
+
+        reqs_b = []
+
+        def mock_req_b(method, url, **kwargs):
+            reqs_b.append((method, url))
+            if method == "POST" and "/cart/shipping" in url and len(reqs_b) == 1:
+                return _make_resp(200, "https://www.dollyteria.com/cart/shipping", real_shipping_html)
+            if method == "POST" and "/cart/shipping" in url:
+                return _make_resp(200, "https://www.dollyteria.com/cart/confirm", confirm_html)
+            return _make_resp(200)
+
+        worker.session.request = mock_req_b
+        ok_b, msg_b, resp_b = worker.proceed_to_confirmation("store_pickup")
+        self.assertTrue(ok_b, f"fast-path 落到 /cart/shipping 时应直接复用并完成结算: {msg_b}")
+        self.assertEqual(
+            reqs_b,
+            [("POST", "https://www.dollyteria.com/cart/shipping"), ("POST", "https://www.dollyteria.com/cart/shipping")],
+        )
+        _, is_so_b = worker._extract_cart_error_reason(resp_b.text)
+        self.assertFalse(is_so_b)
+        self.assertIsNotNone(worker._cached_shipping_params)
+        self.assertIsNotNone(pool_hook._shared_shipping_params)
+
 
 if __name__ == "__main__":
     unittest.main()

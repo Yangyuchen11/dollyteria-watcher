@@ -2128,6 +2128,7 @@ class AutoOrderHook:
         self._shared_shipping_params: Optional[Dict] = None
         self._pool_owner: Optional['AutoOrderHook'] = None
         self._current_race_lane: int = 0
+        self._session_customer_primed: bool = False
 
     def _log_prefix(self) -> str:
         """返回带竞速路编号的统一日志前缀，便于多线程并发时区分各进程/线程"""
@@ -2467,6 +2468,7 @@ class AutoOrderHook:
 
         login_url = "https://www.dollyteria.com/member-login"
         try:
+            self._session_customer_primed = False
             r_get = self._safe_request("GET", login_url, timeout=10)
             if not r_get or r_get.status_code != 200:
                 msg = f"访问登录页遇到异常 (HTTP {r_get.status_code if r_get else '超时/繁忙'})"
@@ -2740,24 +2742,117 @@ class AutoOrderHook:
 
         return False, "加购多次尝试未成功", False
 
+    def _resolve_payment_spec(self, payment_method: Optional[str] = None) -> Tuple[str, str, List[str]]:
+        """解析支付方式对应的名称、默认单选值与匹配关键词"""
+        method = (payment_method or self.payment_method or "cod").lower()
+        if method in ["bank", "bank_transfer", "bank_wire", "銀行振込", "振込"]:
+            return "銀行振込", "1", ["銀行振込", "振込"]
+        if method in ["store_pickup", "store", "店頭", "店頭支払"]:
+            return "店頭支払", "8", ["店頭支払", "店頭にてお支払", "店頭"]
+        return "代金引換", "3", ["代金引換", "代引", "e-コレクト"]
+
+    def _parse_shipping_form_from_response(
+        self,
+        r_ship: requests.Response,
+        target_method_name: str,
+        fallback_pay_val: str,
+        keywords: List[str],
+    ) -> Tuple[bool, str, Optional[str], Optional[Dict], Optional[Dict]]:
+        """从 /cart/shipping 响应中解析配送/支付表单参数并同步共享缓存"""
+        text_ship = r_ship.content.decode("utf-8", "ignore")
+        soup_ship = BeautifulSoup(text_ship, "html.parser")
+
+        # 严格校验表单必须为配送/支付页表单（action 含 cart/shipping 或表单内含 pay_procedure/shipping_method），
+        # 绝不把被踢回 /cart 后的购物车删改表单误当成支付表单提交并污染缓存！
+        form = soup_ship.find("form", action=lambda a: a and "cart/shipping" in a)
+        if not form:
+            for candidate_form in soup_ship.find_all("form"):
+                if (
+                    candidate_form.find("input", {"name": "pay_procedure"})
+                    or candidate_form.find("select", {"name": "delivery[1][shipping_method]"})
+                ):
+                    form = candidate_form
+                    break
+        if not form:
+            reason, _ = self._extract_cart_error_reason(text_ship)
+            detail_suffix = f" ({reason})" if reason else ""
+            return False, f"未定位到配送与支付表单，当前页面: {r_ship.url}{detail_suffix}", None, None, None
+
+        self._session_customer_primed = True
+
+        shipping_method_val = "1"
+        ship_sel = form.find("select", {"name": "delivery[1][shipping_method]"})
+        if ship_sel:
+            opt = ship_sel.find("option", selected=True) or ship_sel.find("option")
+            if opt and opt.get("value"):
+                shipping_method_val = opt.get("value")
+
+        shipping_list_val = "99999999"
+        list_sel = form.find("select", {"name": "delivery[1][shipping_list]"})
+        if list_sel:
+            opt = list_sel.find("option", selected=True) or list_sel.find("option")
+            if opt and opt.get("value"):
+                shipping_list_val = opt.get("value")
+
+        chosen_pay_value = fallback_pay_val
+        pay_options_map: Dict[str, str] = {}
+        for inp in form.find_all("input", {"name": "pay_procedure"}):
+            val = inp.get("value", "")
+            pid = inp.get("id")
+            lbl = soup_ship.find("label", {"for": pid})
+            lbl_text = lbl.get_text() if lbl else ""
+            row_text = inp.find_parent("tr").get_text() if inp.find_parent("tr") else inp.parent.get_text()
+            combined_txt = f"{lbl_text} {row_text}"
+            if val:
+                if any(k in combined_txt for k in ["銀行振込", "振込"]):
+                    pay_options_map["銀行振込"] = val
+                elif any(k in combined_txt for k in ["店頭支払", "店頭にてお支払", "店頭"]):
+                    pay_options_map["店頭支払"] = val
+                elif any(k in combined_txt for k in ["代金引換", "代引", "e-コレクト"]):
+                    pay_options_map["代金引換"] = val
+            if any(k in lbl_text or k in row_text for k in keywords):
+                chosen_pay_value = val
+                logger.info(f"🎯 {self._log_prefix()} 精确锁定【{target_method_name}】选项: pay_procedure={val}")
+                if len(pay_options_map) >= 3:
+                    break
+
+        delivery_payload = {
+            "shippingCount": "1",
+            "cart_payment_display": "t",
+            "delivery[1][shipping_list]": shipping_list_val,
+            "delivery[1][shipping_method]": shipping_method_val,
+            "delivery[1][shippingdate_ymd]": "",
+            "delivery[1][shippingdate_time]": "",
+            "pay_procedure": chosen_pay_value,
+            "customer_comment": "",
+            "go-next": "次へ",
+        }
+
+        action_url = form.get("action") or "https://www.dollyteria.com/cart/shipping"
+        pay_options_map.setdefault(target_method_name, chosen_pay_value)
+        cached_info: Optional[Dict] = None
+        if "cart/shipping" in str(action_url):
+            cached_info = {
+                "action_url": action_url,
+                "shippingCount": "1",
+                "shipping_list": shipping_list_val,
+                "shipping_method": shipping_method_val,
+                "pay_options": pay_options_map,
+            }
+            self._cached_shipping_params = copy.deepcopy(cached_info)
+            if self._pool_owner is not None:
+                self._pool_owner.update_shared_shipping_params(cached_info)
+            elif not getattr(self, "_is_standby_worker", False):
+                self.update_shared_shipping_params(cached_info)
+
+        return True, "", action_url, delivery_payload, cached_info
+
     def proceed_to_confirmation(self, payment_method: str = None, abort_event: Optional[threading.Event] = None) -> Tuple[bool, str, Optional[requests.Response]]:
         """
         推进结算流程并自动选择指定支付方式【代金引換 / 店頭支払 / 銀行振込】，直达下单前确认页面 (/cart/confirm)
         """
         self._sync_browser_fingerprint_headers()
-        method = (payment_method or self.payment_method or "cod").lower()
-        if method in ["bank", "bank_transfer", "bank_wire", "銀行振込", "振込"]:
-            target_method_name = "銀行振込"
-            fallback_pay_val = "1"
-            keywords = ["銀行振込", "振込"]
-        elif method in ["store_pickup", "store", "店頭", "店頭支払"]:
-            target_method_name = "店頭支払"
-            fallback_pay_val = "8"
-            keywords = ["店頭支払", "店頭にてお支払", "店頭"]
-        else:
-            target_method_name = "代金引換"
-            fallback_pay_val = "3"
-            keywords = ["代金引換", "代引", "e-コレクト"]
+        target_method_name, fallback_pay_val, keywords = self._resolve_payment_spec(payment_method)
 
         try:
             # 0. 极速直连通道：若当前会话/Worker 池此前已解析并缓存过同账号的配送与支付表单字段，
@@ -2787,6 +2882,7 @@ class AutoOrderHook:
                 if r_fast:
                     fast_text = r_fast.content.decode("utf-8", "ignore")
                     if "/cart/confirm" in (r_fast.url or "") or "ご購入内容の最終確認" in fast_text or "最終確認" in fast_text:
+                        self._session_customer_primed = True
                         logger.info(f"⚡ {self._log_prefix()} 极速直达最终确认页 (/cart/confirm)，跳过 /cart/customer 往返！支付方式: {target_method_name}")
                         return True, "已成功抵达下单前确认页面", r_fast
                     is_fast_shipping_form = (
@@ -2851,8 +2947,6 @@ class AutoOrderHook:
                 if has_pay_form_already and not shipping_select_form:
                     logger.info(f"⚡ {self._log_prefix()} 结算入口已直达配送与支付表单页 (/cart/shipping)，跳过冗余地址跳转请求！")
                     r_ship = r_cust
-                    text_ship = text_cust
-                    soup_ship = soup_cust
                 elif shipping_select_form:
                     action = shipping_select_form.get("action")
                     ship_id = "99999999"
@@ -2885,94 +2979,12 @@ class AutoOrderHook:
             if not r_ship:
                 return False, "地址选择未能正常响应", None
 
-            text_ship = r_ship.content.decode("utf-8", "ignore")
-            soup_ship = BeautifulSoup(text_ship, "html.parser")
-
-            # 3. 在配送方式与支付方式表单中选择指定支付方式
-            #    严格校验表单必须为配送/支付页表单（action 含 cart/shipping 或表单内含 pay_procedure/shipping_method），
-            #    绝不把被踢回 /cart 后的购物车删改表单误当成支付表单提交并污染缓存！
-            form = soup_ship.find("form", action=lambda a: a and "cart/shipping" in a)
-            if not form:
-                for candidate_form in soup_ship.find_all("form"):
-                    if (
-                        candidate_form.find("input", {"name": "pay_procedure"})
-                        or candidate_form.find("select", {"name": "delivery[1][shipping_method]"})
-                    ):
-                        form = candidate_form
-                        break
-            if not form:
-                reason, _ = self._extract_cart_error_reason(text_ship)
-                detail_suffix = f" ({reason})" if reason else ""
-                return False, f"未定位到配送与支付表单，当前页面: {r_ship.url}{detail_suffix}", r_ship
-
-            # 提取配送方式 (通常为 佐川急便，value='1')
-            shipping_method_val = "1"
-            ship_sel = form.find("select", {"name": "delivery[1][shipping_method]"})
-            if ship_sel:
-                opt = ship_sel.find("option", selected=True) or ship_sel.find("option")
-                if opt and opt.get("value"):
-                    shipping_method_val = opt.get("value")
-
-            # 提取收货人地址 ID (通常为 99999999)
-            shipping_list_val = "99999999"
-            list_sel = form.find("select", {"name": "delivery[1][shipping_list]"})
-            if list_sel:
-                opt = list_sel.find("option", selected=True) or list_sel.find("option")
-                if opt and opt.get("value"):
-                    shipping_list_val = opt.get("value")
-
-            # 查找并锁定对应的支付单选框 (代金引換 为 3，店頭支払 为 8)
-            chosen_pay_value = fallback_pay_val
-            pay_options_map = {}
-            for inp in form.find_all("input", {"name": "pay_procedure"}):
-                val = inp.get("value", "")
-                pid = inp.get("id")
-                lbl = soup_ship.find("label", {"for": pid})
-                lbl_text = lbl.get_text() if lbl else ""
-                row_text = inp.find_parent("tr").get_text() if inp.find_parent("tr") else inp.parent.get_text()
-                combined_txt = f"{lbl_text} {row_text}"
-                if val:
-                    if any(k in combined_txt for k in ["銀行振込", "振込"]):
-                        pay_options_map["銀行振込"] = val
-                    elif any(k in combined_txt for k in ["店頭支払", "店頭にてお支払", "店頭"]):
-                        pay_options_map["店頭支払"] = val
-                    elif any(k in combined_txt for k in ["代金引換", "代引", "e-コレクト"]):
-                        pay_options_map["代金引換"] = val
-                if any(k in lbl_text or k in row_text for k in keywords):
-                    chosen_pay_value = val
-                    logger.info(f"🎯 {self._log_prefix()} 精确锁定【{target_method_name}】选项: pay_procedure={val}")
-                    if len(pay_options_map) >= 3:
-                        break
-
-            # 组装完整的提交参数
-            delivery_payload = {
-                "shippingCount": "1",
-                "cart_payment_display": "t",
-                "delivery[1][shipping_list]": shipping_list_val,
-                "delivery[1][shipping_method]": shipping_method_val,
-                "delivery[1][shippingdate_ymd]": "",
-                "delivery[1][shippingdate_time]": "",
-                "pay_procedure": chosen_pay_value,
-                "customer_comment": "",
-                "go-next": "次へ",
-            }
-
-            action_url = form.get("action") or "https://www.dollyteria.com/cart/shipping"
-            # 仅当 action_url 确认为配送/支付提交路径时才写入极速直达缓存，防止缓存被异常页面污染
-            pay_options_map.setdefault(target_method_name, chosen_pay_value)
-            if "cart/shipping" in str(action_url):
-                cached_info = {
-                    "action_url": action_url,
-                    "shippingCount": "1",
-                    "shipping_list": shipping_list_val,
-                    "shipping_method": shipping_method_val,
-                    "pay_options": pay_options_map,
-                }
-                self._cached_shipping_params = copy.deepcopy(cached_info)
-                if self._pool_owner is not None:
-                    self._pool_owner.update_shared_shipping_params(cached_info)
-                elif not getattr(self, "_is_standby_worker", False):
-                    self.update_shared_shipping_params(cached_info)
+            # 3. 解析配送与支付方式表单并缓存
+            ok_form, err_msg, action_url, delivery_payload, _ = self._parse_shipping_form_from_response(
+                r_ship, target_method_name, fallback_pay_val, keywords
+            )
+            if not ok_form or not action_url or not delivery_payload:
+                return False, err_msg, r_ship
 
             logger.info(f"{self._log_prefix()} 正在提交【{target_method_name}】结算配置，直达下单前确认页 (/cart/confirm)...")
             r_confirm = self._safe_request("POST", action_url, data=delivery_payload, abort_event=abort_event, timeout=(2.5, 5.5), allow_redirects=True)
@@ -3126,10 +3138,10 @@ class AutoOrderHook:
             "confirm_url": resp.url,
         }
 
-    def clear_cart(self, quiet_if_empty: bool = False):
+    def clear_cart(self, quiet_if_empty: bool = False, max_retries: Optional[int] = None):
         """清空当前会话购物车中的所有商品"""
         try:
-            r = self._safe_request("GET", "https://www.dollyteria.com/cart", timeout=10)
+            r = self._safe_request("GET", "https://www.dollyteria.com/cart", max_retries=max_retries, timeout=10)
             if not r:
                 return
             soup = BeautifulSoup(r.content.decode("utf-8", "ignore"), "html.parser")
@@ -3704,6 +3716,675 @@ class AutoOrderHook:
                 threading.Thread(target=_cleanup_inflight, daemon=True).start()
             elif used_tokens:
                 RecaptchaTokenProvider.get_instance().release_tokens(list(used_tokens))
+
+    def _clone_relay_worker(self, source_worker: 'AutoOrderHook', lane_num: int) -> 'AutoOrderHook':
+        """基于已推进状态的源 Worker 克隆独立会话对象（深拷贝 Cookie 与请求头），供分阶段接力多线程安全并发"""
+        clone = AutoOrderHook(
+            username=source_worker.username,
+            password=source_worker.password,
+            dry_run=False,
+            payment_method=source_worker.payment_method,
+            retry_delay=source_worker.retry_delay,
+            max_retries=source_worker.max_retries,
+            standby_workers=source_worker.standby_workers_count,
+            proxy=source_worker.proxy,
+        )
+        clone.session.headers.update(dict(source_worker.session.headers))
+        for cookie in source_worker.session.cookies:
+            clone.session.cookies.set_cookie(copy.deepcopy(cookie))
+        clone._is_standby_worker = True
+        clone._pool_owner = self
+        clone.is_logged_in = True
+        clone._current_race_lane = lane_num
+        clone._session_customer_primed = getattr(source_worker, "_session_customer_primed", False)
+        clone._cached_shipping_params = copy.deepcopy(getattr(source_worker, "_cached_shipping_params", None))
+        return clone
+
+    @staticmethod
+    def _sync_cookies_to_workers(src_worker: 'AutoOrderHook', target_workers: List['AutoOrderHook']):
+        """将阶段胜出 Worker 的最新服务端 Cookie 状态同步到其余接力克隆体"""
+        primed = getattr(src_worker, "_session_customer_primed", False)
+        for w in target_workers:
+            if w is src_worker:
+                continue
+            for cookie in src_worker.session.cookies:
+                w.session.cookies.set_cookie(copy.deepcopy(cookie))
+            if primed:
+                w._session_customer_primed = True
+
+    @staticmethod
+    def _run_stage_race(
+        stage_name: str,
+        workers: List['AutoOrderHook'],
+        task_fn: Callable[[int, 'AutoOrderHook', threading.Event], Dict],
+        stagger_sec: float = 0.08,
+    ) -> Tuple[Optional[Dict], List[Optional[Dict]]]:
+        """
+        通用阶段并发接力调度器：
+        - 所有线程并发（微错峰）冲击当前阶段；
+        - 任一路返回 ok / sold_out / recaptcha_rejected 时立即触发 stage_stop_event 熔断同阶段其余路；
+        - 严格等待全部在途线程退出后按优先级合并结果：ok > sold_out > recaptcha_rejected > need_stage2 > failed > aborted。
+        """
+        stage_stop_event = threading.Event()
+        results: List[Optional[Dict]] = [None] * len(workers)
+        lock = threading.Lock()
+        terminal_statuses = ("ok", "sold_out", "recaptcha_rejected")
+        priority_order = ("ok", "sold_out", "recaptcha_rejected", "need_stage2", "failed", "aborted")
+
+        def _runner(idx: int, w: 'AutoOrderHook'):
+            if stagger_sec > 0 and idx > 0:
+                if stage_stop_event.wait(timeout=round(stagger_sec * idx, 3)):
+                    with lock:
+                        results[idx] = {"status": "aborted", "lane": idx + 1, "worker": w}
+                    return
+            try:
+                res = task_fn(idx, w, stage_stop_event)
+                if not isinstance(res, dict):
+                    res = {"status": "failed", "lane": idx + 1, "worker": w, "message": f"{stage_name} 返回无效结果"}
+            except Exception as e:
+                logger.error(f"[Auto-Order][{stage_name}][竞速路#{idx + 1}] 执行异常: {e}", exc_info=True)
+                res = {"status": "failed", "lane": idx + 1, "worker": w, "message": str(e)}
+            with lock:
+                results[idx] = res
+                if res.get("status") in terminal_statuses:
+                    stage_stop_event.set()
+
+        threads = [
+            threading.Thread(target=_runner, args=(i, w), name=f"{stage_name}_L{i + 1}", daemon=True)
+            for i, w in enumerate(workers)
+        ]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
+
+        valid = [r for r in results if isinstance(r, dict)]
+        best: Optional[Dict] = None
+        for status_key in priority_order:
+            for r in valid:
+                if r.get("status") == status_key:
+                    best = r
+                    break
+            if best is not None:
+                break
+        return best, results
+
+    def execute_staged_race_checkout(
+        self,
+        item_id: str,
+        item_title: str = "",
+        race_threads: int = 2,
+        payment_method: Optional[str] = None,
+        is_priority: bool = True,
+    ) -> Dict:
+        """
+        分阶段接力竞速实盘下单流水线（用于多路优先规则抢购）：
+        阶段1: m 路独立账号会话并发加购 -> 任一路入车立即熔断其余路并克隆会话
+        阶段2: m 路并发冲刺 /cart/customer 拿支付表单（已预热会话+缓存可直接跳过）
+        阶段3: m 路并发提交 POST /cart/shipping 冲刺 /cart/confirm
+        阶段4: m 路并发提交最终「購入する」冲刺 /cart/complete（仅预取 1 枚高分令牌，遇拦截自动整批换签）
+        """
+        m = max(2, int(race_threads))
+        item_id = str(item_id).strip()
+        method = payment_method or self.payment_method or "cod"
+        target_name, fallback_pay_val, keywords = self._resolve_payment_spec(method)
+        t0 = time.time()
+        steps_log: List[str] = [
+            f"启动分阶段接力竞速 ({m} 路, 指定支付: 【{target_name}】, 模式: 真实下单)"
+        ]
+
+        token_box = {"token": "", "issued_at": 0.0}
+        used_tokens: List[str] = []
+        entered_final_stage = False
+        final_success = False
+        winner_worker: Optional['AutoOrderHook'] = None
+        clones: List['AutoOrderHook'] = []
+
+        AutoOrderHook._begin_active_checkout(item_id=item_id, is_priority=is_priority)
+
+        def _prefetch_recaptcha():
+            try:
+                tok = RecaptchaTokenProvider.get_instance().get_token(
+                    sitekey=DEFAULT_RECAPTCHA_SITEKEY,
+                    action="submit",
+                )
+                if tok:
+                    token_box["token"] = tok
+                    token_box["issued_at"] = time.time()
+                    used_tokens.append(tok)
+            except Exception as e:
+                logger.warning(f"[Auto-Order][接力竞速] 并行预取 reCAPTCHA 令牌异常: {e}")
+
+        token_thread = threading.Thread(target=_prefetch_recaptcha, name=f"RelayRecaptcha_{item_id}", daemon=True)
+        token_thread.start()
+
+        def _inspect_shipping_resp(r_ship: Optional[requests.Response], lane_num: int, w: 'AutoOrderHook') -> Dict:
+            if not r_ship:
+                return {"status": "failed", "lane": lane_num, "worker": w, "message": "地址选择未能正常响应"}
+            txt = r_ship.content.decode("utf-8", "ignore")
+            soup_s = BeautifulSoup(txt, "html.parser")
+            has_form = bool(
+                soup_s.find("form", action=lambda a: a and "cart/shipping" in a)
+                or soup_s.find("input", {"name": "pay_procedure"})
+                or soup_s.find("select", {"name": "delivery[1][shipping_method]"})
+            )
+            if has_form:
+                return {"status": "ok", "lane": lane_num, "worker": w, "resp": r_ship}
+            is_item_err = bool(r_ship.url and "item_err=1" in r_ship.url)
+            reason, is_so = w._extract_cart_error_reason(txt)
+            detail = f" ({reason})" if reason else ""
+            if is_so or is_item_err:
+                return {"status": "sold_out", "lane": lane_num, "worker": w, "resp": r_ship, "message": f"未定位到配送与支付表单，当前页面: {r_ship.url}{detail}"}
+            return {"status": "failed", "lane": lane_num, "worker": w, "resp": r_ship, "message": f"未定位到配送与支付表单，当前页面: {r_ship.url}{detail}"}
+
+        try:
+            # ==================== 阶段 1：m 路独立会话并发加购 ====================
+            stage1_workers: List['AutoOrderHook'] = []
+            for idx in range(m):
+                w = self.get_worker()
+                w.dry_run = False
+                w.payment_method = method
+                w.retry_delay = self.retry_delay
+                w.max_retries = self.max_retries
+                w._current_race_lane = idx + 1
+                stage1_workers.append(w)
+
+            def _stage1_task(idx: int, w: 'AutoOrderHook', stop_ev: threading.Event) -> Dict:
+                w._current_race_lane = idx + 1
+                if not w.is_logged_in:
+                    ok_login, msg_login = w.login()
+                    if not ok_login:
+                        return {"status": "failed", "lane": idx + 1, "worker": w, "message": f"会员登录失败: {msg_login}"}
+                ok_cart, msg_cart, is_so_cart = w.add_to_cart(item_id, abort_event=stop_ev)
+                if ok_cart:
+                    return {"status": "ok", "lane": idx + 1, "worker": w, "message": msg_cart}
+                if stop_ev.is_set() and not is_so_cart:
+                    return {"status": "aborted", "lane": idx + 1, "worker": w, "message": msg_cart}
+                if is_so_cart:
+                    return {"status": "sold_out", "lane": idx + 1, "worker": w, "message": msg_cart}
+                return {"status": "failed", "lane": idx + 1, "worker": w, "message": msg_cart}
+
+            s1_best, s1_results = self._run_stage_race("Stage1-AddToCart", stage1_workers, _stage1_task, stagger_sec=0.10)
+
+            win_w = s1_best.get("worker") if (s1_best and s1_best.get("status") == "ok") else None
+            winner_worker = win_w
+
+            # 立即释放非胜出路回备用池；若偶发多路同毫秒入车，后台异步清车后归还，零阻塞且不污染备用池
+            for idx, w in enumerate(stage1_workers):
+                if w is winner_worker:
+                    continue
+                w._current_race_lane = 0
+                r_item = s1_results[idx] if idx < len(s1_results) else None
+                if isinstance(r_item, dict) and r_item.get("status") == "ok":
+                    def _clean_extra_winner(extra_w: 'AutoOrderHook' = w):
+                        try:
+                            extra_w.clear_cart(quiet_if_empty=True, max_retries=1)
+                        except Exception:
+                            pass
+                        finally:
+                            self.release_worker(extra_w)
+                    threading.Thread(target=_clean_extra_winner, name=f"CleanExtraCart_{item_id}", daemon=True).start()
+                else:
+                    self.release_worker(w)
+
+            if not s1_best or s1_best.get("status") != "ok" or winner_worker is None:
+                is_so = bool(s1_best and s1_best.get("status") == "sold_out")
+                msg = (s1_best or {}).get("message") or "加购未能成功"
+                steps_log.append(f"阶段1-并发加购: 失败 ({msg})")
+                return {
+                    "success": False,
+                    "step": "add_to_cart",
+                    "dry_run": False,
+                    "is_sold_out": is_so,
+                    "message": f"商品加购失败: {msg}",
+                    "steps_log": steps_log,
+                    "elapsed_sec": round(time.time() - t0, 2),
+                }
+
+            AutoOrderHook._begin_final_checkout_stage()
+            entered_final_stage = True
+            steps_log.append(f"阶段1-并发加购: 竞速路#{s1_best['lane']} 率先入车，已克隆会话 ({m} 路) 接力结算")
+            logger.info(
+                f"🏁 [接力阶段1-加购胜出] 商品 [{item_id}] 竞速路#{s1_best['lane']} 率先入车，"
+                f"立即熔断其余加购路并克隆已入车会话({m}路)全速冲刺结算！"
+            )
+
+            # 克隆已入车会话到 m 路独立 Session 对象，避免跨线程共用 requests.Session
+            winner_worker._current_race_lane = 1
+            clones = [self._clone_relay_worker(winner_worker, i + 2) for i in range(m - 1)]
+            checkout_workers: List['AutoOrderHook'] = [winner_worker] + clones
+
+            # ==================== 阶段 2：结算入口与支付表单（若已预热且有缓存可直跳） ====================
+            action_url: Optional[str] = None
+            delivery_payload: Optional[Dict] = None
+            cached_params = getattr(winner_worker, "_cached_shipping_params", None)
+            if (
+                getattr(winner_worker, "_session_customer_primed", False)
+                and cached_params
+                and "cart/shipping" in str(cached_params.get("action_url") or "")
+            ):
+                pay_map = cached_params.get("pay_options", {})
+                fast_pay_val = pay_map.get(target_name, fallback_pay_val)
+                action_url = cached_params.get("action_url") or "https://www.dollyteria.com/cart/shipping"
+                delivery_payload = {
+                    "shippingCount": cached_params.get("shippingCount", "1"),
+                    "cart_payment_display": "t",
+                    "delivery[1][shipping_list]": cached_params.get("shipping_list", "99999999"),
+                    "delivery[1][shipping_method]": cached_params.get("shipping_method", "1"),
+                    "delivery[1][shippingdate_ymd]": "",
+                    "delivery[1][shippingdate_time]": "",
+                    "pay_procedure": fast_pay_val,
+                    "customer_comment": "",
+                    "go-next": "次へ",
+                }
+                steps_log.append("阶段2-结算入口: 极速直达跳过 (/cart/customer 已预热)")
+                logger.info(f"⚡ [接力阶段2-跳过] 商品 [{item_id}] 会话已预热且命中表单缓存，{m} 路直接冲刺 POST /cart/shipping！")
+            else:
+                def _stage2_task(idx: int, w: 'AutoOrderHook', stop_ev: threading.Event) -> Dict:
+                    r_cust = w._safe_request("GET", "https://www.dollyteria.com/cart/customer", abort_event=stop_ev, timeout=(2.5, 5.0), allow_redirects=True)
+                    if not r_cust:
+                        if stop_ev.is_set():
+                            return {"status": "aborted", "lane": idx + 1, "worker": w}
+                        return {"status": "failed", "lane": idx + 1, "worker": w, "message": "未能打开结算入口页面 (/cart/customer)"}
+                    text_cust = r_cust.content.decode("utf-8", "ignore")
+                    soup_cust = BeautifulSoup(text_cust, "html.parser")
+                    if soup_cust.find("input", {"name": "password"}):
+                        r_cust = w._safe_request("POST", "https://www.dollyteria.com/cart/customer", data={
+                            "mode": "memberlogin",
+                            "email": w.username,
+                            "password": w.password,
+                            "login": "ログイン",
+                        }, abort_event=stop_ev, timeout=(2.5, 5.0), allow_redirects=True)
+                        if not r_cust:
+                            if stop_ev.is_set():
+                                return {"status": "aborted", "lane": idx + 1, "worker": w}
+                            return {"status": "failed", "lane": idx + 1, "worker": w, "message": "结算会员登录请求超时或官网繁忙"}
+                        text_cust = r_cust.content.decode("utf-8", "ignore")
+                        soup_cust = BeautifulSoup(text_cust, "html.parser")
+
+                    shipping_select_form = soup_cust.find("form", action=lambda a: a and "shipping-list" in a)
+                    has_pay_form_already = bool(
+                        soup_cust.find("input", {"name": "pay_procedure"})
+                        or soup_cust.find("select", {"name": "delivery[1][shipping_method]"})
+                    )
+                    if has_pay_form_already and not shipping_select_form:
+                        return {"status": "ok", "lane": idx + 1, "worker": w, "resp": r_cust}
+                    if shipping_select_form:
+                        act = shipping_select_form.get("action")
+                        ship_id = "99999999"
+                        id_inp = shipping_select_form.find("input", {"name": "shipping-id"})
+                        if id_inp and id_inp.get("value"):
+                            ship_id = id_inp.get("value")
+                        r_ship = w._safe_request("POST", act, data={
+                            "mode": "shipping-select",
+                            "shipping-id": ship_id,
+                        }, abort_event=stop_ev, timeout=(2.5, 5.0), allow_redirects=True)
+                        return _inspect_shipping_resp(r_ship, idx + 1, w)
+
+                    cust_url = r_cust.url or ""
+                    cust_reason, cust_sold_out = w._extract_cart_error_reason(text_cust)
+                    cust_item_err = "item_err=1" in cust_url
+                    cust_empty_cart = any(
+                        mk in text_cust for mk in [
+                            "カートに商品が入っていません",
+                            "カートの中に商品はありません",
+                            "ショッピングカートに商品はありません",
+                            "カートは空",
+                        ]
+                    )
+                    if cust_sold_out or cust_item_err or cust_empty_cart:
+                        detail = f" ({cust_reason})" if cust_reason else ""
+                        return {
+                            "status": "sold_out" if (cust_sold_out or cust_item_err) else "failed",
+                            "lane": idx + 1,
+                            "worker": w,
+                            "resp": r_cust,
+                            "message": f"结算入口页异常，当前页面: {cust_url}{detail}",
+                        }
+
+                    r_ship = w._safe_request("GET", "https://www.dollyteria.com/cart/shipping?shipping_no=1", abort_event=stop_ev, timeout=(2.5, 5.0), allow_redirects=True)
+                    return _inspect_shipping_resp(r_ship, idx + 1, w)
+
+                s2_best, _ = self._run_stage_race("Stage2-Customer", checkout_workers, _stage2_task, stagger_sec=0.06)
+                if not s2_best or s2_best.get("status") != "ok":
+                    is_so = bool(s2_best and s2_best.get("status") == "sold_out")
+                    msg = (s2_best or {}).get("message") or "未能定位到配送与支付表单"
+                    steps_log.append(f"阶段2-结算入口: 失败 ({msg})")
+                    return {
+                        "success": False,
+                        "step": "confirmation_flow",
+                        "dry_run": False,
+                        "is_sold_out": is_so,
+                        "message": f"结算推进失败: {msg}",
+                        "steps_log": steps_log,
+                        "elapsed_sec": round(time.time() - t0, 2),
+                    }
+
+                self._sync_cookies_to_workers(s2_best["worker"], checkout_workers)
+                ok_form, err_form, action_url, delivery_payload, _ = winner_worker._parse_shipping_form_from_response(
+                    s2_best["resp"], target_name, fallback_pay_val, keywords
+                )
+                if not ok_form or not action_url or not delivery_payload:
+                    steps_log.append(f"阶段2-结算入口: 解析表单失败 ({err_form})")
+                    return {
+                        "success": False,
+                        "step": "confirmation_flow",
+                        "dry_run": False,
+                        "is_sold_out": False,
+                        "message": f"结算推进失败: {err_form}",
+                        "steps_log": steps_log,
+                        "elapsed_sec": round(time.time() - t0, 2),
+                    }
+                steps_log.append(f"阶段2-结算入口: 竞速路#{s2_best['lane']} 率先穿透 (/cart/shipping)")
+                logger.info(f"🏁 [接力阶段2-结算入口胜出] 商品 [{item_id}] 竞速路#{s2_best['lane']} 已获取支付表单，全速并发冲刺 /cart/confirm！")
+
+            # ==================== 阶段 3：m 路并发提交支付方式直达 /cart/confirm ====================
+            confirm_resp: Optional[requests.Response] = None
+            for s3_round in range(2):
+                def _stage3_task(idx: int, w: 'AutoOrderHook', stop_ev: threading.Event) -> Dict:
+                    r_confirm = w._safe_request(
+                        "POST",
+                        action_url,
+                        data=dict(delivery_payload),
+                        abort_event=stop_ev,
+                        timeout=(2.5, 5.5),
+                        allow_redirects=True,
+                    )
+                    if not r_confirm:
+                        if stop_ev.is_set():
+                            return {"status": "aborted", "lane": idx + 1, "worker": w}
+                        return {"status": "failed", "lane": idx + 1, "worker": w, "message": "提交支付与配送方式配置遭遇网络/繁忙超时"}
+                    c_text = r_confirm.content.decode("utf-8", "ignore")
+                    if "/cart/confirm" in (r_confirm.url or "") or "ご購入内容の最終確認" in c_text or "最終確認" in c_text:
+                        return {"status": "ok", "lane": idx + 1, "worker": w, "resp": r_confirm}
+                    is_shipping_form = (
+                        "cart/shipping" in (r_confirm.url or "")
+                        and (
+                            'name="pay_procedure"' in c_text
+                            or "name='pay_procedure'" in c_text
+                            or "delivery[1][shipping_method]" in c_text
+                        )
+                    )
+                    if is_shipping_form:
+                        return {"status": "need_stage2", "lane": idx + 1, "worker": w, "resp": r_confirm}
+                    is_item_err = bool(r_confirm.url and "item_err=1" in r_confirm.url)
+                    reason, is_so = w._extract_cart_error_reason(c_text)
+                    detail = f" ({reason})" if reason else ""
+                    if is_so or is_item_err:
+                        return {"status": "sold_out", "lane": idx + 1, "worker": w, "resp": r_confirm, "message": f"未正确跳转至确认页，当前页面: {r_confirm.url}{detail}"}
+                    return {"status": "failed", "lane": idx + 1, "worker": w, "resp": r_confirm, "message": f"未正确跳转至确认页，当前页面: {r_confirm.url}{detail}"}
+
+                s3_best, _ = self._run_stage_race("Stage3-Shipping", checkout_workers, _stage3_task, stagger_sec=0.06)
+                if s3_best and s3_best.get("status") == "need_stage2" and s3_round == 0:
+                    self._sync_cookies_to_workers(s3_best["worker"], checkout_workers)
+                    ok_f, err_f, new_act, new_pay, _ = winner_worker._parse_shipping_form_from_response(
+                        s3_best["resp"], target_name, fallback_pay_val, keywords
+                    )
+                    if ok_f and new_act and new_pay:
+                        action_url = new_act
+                        delivery_payload = new_pay
+                        continue
+                if s3_best and s3_best.get("status") == "ok":
+                    confirm_resp = s3_best["resp"]
+                    self._sync_cookies_to_workers(s3_best["worker"], checkout_workers)
+                    steps_log.append(f"阶段3-确认页: 竞速路#{s3_best['lane']} 率先抵达 /cart/confirm")
+                    logger.info(f"🏁 [接力阶段3-确认页胜出] 商品 [{item_id}] 竞速路#{s3_best['lane']} 已抵达 /cart/confirm，全速并发提交最终购买！")
+                    break
+                is_so = bool(s3_best and s3_best.get("status") == "sold_out")
+                msg = (s3_best or {}).get("message") or "未正确跳转至确认页"
+                steps_log.append(f"阶段3-确认页: 失败 ({msg})")
+                return {
+                    "success": False,
+                    "step": "confirmation_flow",
+                    "dry_run": False,
+                    "is_sold_out": is_so,
+                    "message": f"结算推进失败: {msg}",
+                    "steps_log": steps_log,
+                    "elapsed_sec": round(time.time() - t0, 2),
+                }
+
+            if confirm_resp is None:
+                return {
+                    "success": False,
+                    "step": "confirmation_flow",
+                    "dry_run": False,
+                    "is_sold_out": False,
+                    "message": "结算推进失败: 未能抵达确认页",
+                    "steps_log": steps_log,
+                    "elapsed_sec": round(time.time() - t0, 2),
+                }
+
+            # ==================== 阶段 4：解析确认页并 m 路并发提交最终「購入する」 ====================
+            details = winner_worker.parse_confirmation_details(confirm_resp)
+            confirm_html = confirm_resp.content.decode("utf-8", "ignore")
+            confirm_soup = BeautifulSoup(confirm_html, "html.parser")
+            final_form = confirm_soup.find("form", action=lambda a: a and "cart/confirm" in a) or confirm_soup.find("form")
+            if not final_form:
+                return {
+                    "success": False,
+                    "step": "final_submit",
+                    "dry_run": False,
+                    "is_sold_out": False,
+                    "message": "在确认页未找到最终提交表单",
+                    "steps_log": steps_log,
+                    "elapsed_sec": round(time.time() - t0, 2),
+                }
+
+            final_data: Dict[str, str] = {}
+            for inp in final_form.find_all("input"):
+                itype = inp.get("type", "text").lower()
+                n = inp.get("name")
+                v = inp.get("value", "")
+                if not n or itype == "submit" or (itype == "checkbox" and n != "policy_agree"):
+                    continue
+                final_data[n] = v
+            final_data["policy_agree"] = "1"
+            final_data["go-next"] = "購入する"
+            confirm_action_url = final_form.get("action") or "https://www.dollyteria.com/cart/confirm"
+
+            m_sitekey = re.search(r"recaptcha/api\.js\?render=([0-9A-Za-z_-]+)", confirm_html)
+            page_sitekey = m_sitekey.group(1) if m_sitekey else DEFAULT_RECAPTCHA_SITEKEY
+
+            token_thread.join(timeout=12.0)
+            recaptcha_token = token_box.get("token", "")
+            token_issued_at = token_box.get("issued_at", 0.0)
+            token_too_old = bool(recaptcha_token and token_issued_at > 0 and (time.time() - token_issued_at) > 12.0)
+            if not recaptcha_token or page_sitekey != DEFAULT_RECAPTCHA_SITEKEY or token_too_old:
+                if token_too_old and recaptcha_token:
+                    logger.info("[Auto-Order][接力竞速] 预取令牌已超 12s，正在实时换签新令牌...")
+                    RecaptchaTokenProvider.get_instance().release_tokens([recaptcha_token])
+                recaptcha_token = RecaptchaTokenProvider.get_instance().get_token(
+                    sitekey=page_sitekey,
+                    action="submit",
+                    force_fresh=True,
+                )
+                if recaptcha_token:
+                    used_tokens.append(recaptcha_token)
+
+            if recaptcha_token:
+                final_data["recaptcha_token"] = recaptcha_token
+                steps_log.append("Google reCAPTCHA v3 验证: 令牌已自动签发并注入 (recaptcha_token)")
+            else:
+                steps_log.append("Google reCAPTCHA v3 验证: 警告 (未能签发令牌，尝试直接提交)")
+
+            soldout_kws = [
+                "在庫が不足", "在庫数が0", "在庫数が 0", "在庫がありません",
+                "売り切れ", "売切", "品切れ", "在庫切れ", "現在、商品はございません",
+                "購入はできません", "ご購入いただけません",
+            ]
+            max_recaptcha_resigns = min(16, max(8, self.standby_workers_count * 2))
+            max_recaptcha_attempts = max_recaptcha_resigns + 1
+            provider = RecaptchaTokenProvider.get_instance()
+            last_s4_best: Optional[Dict] = None
+
+            logger.warning(f"🚨 [Auto-Order 接力竞速真实下单] 正在 {m} 路并发提交最终「購入する」订单确认...")
+
+            for submit_attempt in range(max_recaptcha_attempts):
+                if recaptcha_token:
+                    final_data["recaptcha_token"] = recaptcha_token
+
+                def _stage4_task(idx: int, w: 'AutoOrderHook', stop_ev: threading.Event) -> Dict:
+                    resp_complete = w._safe_request(
+                        "POST",
+                        confirm_action_url,
+                        data=dict(final_data),
+                        abort_event=stop_ev,
+                        timeout=(2.5, 5.5),
+                        allow_redirects=True,
+                    )
+                    if not resp_complete:
+                        if stop_ev.is_set():
+                            return {"status": "aborted", "lane": idx + 1, "worker": w}
+                        return {"status": "failed", "lane": idx + 1, "worker": w, "message": "最终下单提交遭遇网络超时或官网 503 持续繁忙"}
+                    try:
+                        c_txt = resp_complete.content.decode("utf-8")
+                    except UnicodeDecodeError:
+                        c_txt = resp_complete.content.decode("euc-jp", "ignore")
+
+                    if "注文完了" in c_txt or "/cart/complete" in (resp_complete.url or ""):
+                        return {"status": "ok", "lane": idx + 1, "worker": w, "resp": resp_complete, "text": c_txt}
+                    is_item_err_redir = bool(resp_complete.url and "item_err=1" in resp_complete.url)
+                    if any(k in c_txt for k in soldout_kws) or is_item_err_redir:
+                        return {"status": "sold_out", "lane": idx + 1, "worker": w, "resp": resp_complete, "text": c_txt}
+                    if "reCAPTCHAの検証に失敗しました" in c_txt:
+                        return {"status": "recaptcha_rejected", "lane": idx + 1, "worker": w, "resp": resp_complete, "text": c_txt}
+                    return {"status": "failed", "lane": idx + 1, "worker": w, "resp": resp_complete, "text": c_txt}
+
+                s4_best, _ = self._run_stage_race("Stage4-FinalSubmit", checkout_workers, _stage4_task, stagger_sec=0.06)
+                last_s4_best = s4_best
+                s4_status = s4_best.get("status") if s4_best else "failed"
+
+                if s4_status == "ok":
+                    if final_data.get("recaptcha_token"):
+                        provider.mark_token_outcome(final_data["recaptcha_token"], success=True)
+                    final_success = True
+                    resp_complete = s4_best["resp"]
+                    steps_log.append(f"阶段4-最终下单: 竞速路#{s4_best['lane']} 下单成功！")
+                    logger.info(f"🎉 [接力阶段4-下单成功] 商品 [{item_id}] 竞速路#{s4_best['lane']} 已成功完成最终「購入する」提交！")
+                    return {
+                        "success": True,
+                        "step": "order_complete",
+                        "dry_run": False,
+                        "is_sold_out": False,
+                        "message": f"🎉 商品已成功完成自动下单！支付方式为【{details.get('payment_method', target_name)}】。",
+                        "elapsed_sec": round(time.time() - t0, 2),
+                        "steps_log": steps_log,
+                        "final_url": resp_complete.url,
+                        "details": details,
+                        "payment_method": details.get("payment_method", target_name),
+                    }
+
+                if s4_status == "sold_out":
+                    resp_complete = s4_best.get("resp")
+                    c_txt = s4_best.get("text", "")
+                    err_reasons = []
+                    if c_txt:
+                        err_soup = BeautifulSoup(c_txt, "html.parser")
+                        for el in err_soup.select(".error_status, .form_error, .error_msg, .err_msg"):
+                            txt = el.get_text(" ", strip=True)
+                            if txt and txt not in err_reasons and len(txt) < 200:
+                                err_reasons.append(txt)
+                    err_detail = f" ({' / '.join(err_reasons[:2])})" if err_reasons else " (商品在最后结算瞬间已被他人抢先买走售罄)"
+                    logger.warning(
+                        f"🛑 [Auto-Order][接力竞速] 确认页提示商品 [{item_id}] 已售罄或库存归零 (URL: {getattr(resp_complete, 'url', '')})，智能熔断立即终止重试！"
+                    )
+                    steps_log.append(f"最终订单提交: 提交返回异常{err_detail}")
+                    return {
+                        "success": False,
+                        "step": "order_complete",
+                        "dry_run": False,
+                        "is_sold_out": True,
+                        "message": f"最终下单提交未确认成功{err_detail}，请立即手动核对！",
+                        "elapsed_sec": round(time.time() - t0, 2),
+                        "steps_log": steps_log,
+                        "final_url": getattr(resp_complete, "url", ""),
+                        "details": details,
+                        "payment_method": details.get("payment_method", target_name),
+                    }
+
+                if s4_status == "recaptcha_rejected":
+                    cur_tok = final_data.get("recaptcha_token", "")
+                    if cur_tok:
+                        provider.mark_token_outcome(cur_tok, success=False)
+                        provider.release_tokens([cur_tok])
+                    if submit_attempt < max_recaptcha_attempts - 1:
+                        logger.warning(
+                            f"⚠️ [Auto-Order][接力竞速] 最终提交遭遇 reCAPTCHA 校验拦截 (长度: {len(cur_tok)})，保持购物车与结算状态实时重签新令牌重试 "
+                            f"(第 {submit_attempt + 1}/{max_recaptcha_attempts - 1} 次)..."
+                        )
+                        fresh_tok = provider.get_token(
+                            sitekey=page_sitekey,
+                            action="submit",
+                            force_fresh=True,
+                        )
+                        if fresh_tok:
+                            used_tokens.append(fresh_tok)
+                            recaptcha_token = fresh_tok
+                            continue
+                    break
+
+                break
+
+            resp_complete = last_s4_best.get("resp") if last_s4_best else None
+            if not resp_complete:
+                return {
+                    "success": False,
+                    "step": "final_submit",
+                    "dry_run": False,
+                    "is_sold_out": False,
+                    "message": (last_s4_best or {}).get("message") or "最终下单提交遭遇网络超时或官网 503 持续繁忙",
+                    "steps_log": steps_log,
+                    "elapsed_sec": round(time.time() - t0, 2),
+                }
+
+            c_txt = last_s4_best.get("text", "")
+            err_reasons = []
+            if c_txt:
+                err_soup = BeautifulSoup(c_txt, "html.parser")
+                for el in err_soup.select(".error_status, .form_error, .error_msg, .err_msg"):
+                    txt = el.get_text(" ", strip=True)
+                    if txt and txt not in err_reasons and len(txt) < 200:
+                        err_reasons.append(txt)
+            err_detail = f" ({' / '.join(err_reasons[:2])})" if err_reasons else ""
+            steps_log.append(f"最终订单提交: 提交返回异常{err_detail}")
+            return {
+                "success": False,
+                "step": "order_complete",
+                "dry_run": False,
+                "is_sold_out": False,
+                "message": f"最终下单提交未确认成功{err_detail}，请立即手动核对！",
+                "elapsed_sec": round(time.time() - t0, 2),
+                "steps_log": steps_log,
+                "final_url": getattr(resp_complete, "url", ""),
+                "details": details,
+                "payment_method": details.get("payment_method", target_name),
+            }
+        finally:
+            for c in clones:
+                c._current_race_lane = 0
+                try:
+                    c.session.close()
+                except Exception:
+                    pass
+            if entered_final_stage:
+                AutoOrderHook._end_final_checkout_stage()
+            AutoOrderHook._end_active_checkout(item_id=item_id, is_priority=is_priority)
+            if token_thread.is_alive():
+                def _cleanup_inflight():
+                    token_thread.join(timeout=12.0)
+                    if used_tokens:
+                        RecaptchaTokenProvider.get_instance().release_tokens(list(used_tokens))
+                threading.Thread(target=_cleanup_inflight, daemon=True).start()
+            elif used_tokens:
+                RecaptchaTokenProvider.get_instance().release_tokens(list(used_tokens))
+            if winner_worker is not None:
+                winner_worker._current_race_lane = 0
+                if not final_success and entered_final_stage:
+                    try:
+                        winner_worker.clear_cart(quiet_if_empty=True, max_retries=1)
+                    except Exception:
+                        pass
+                self.release_worker(winner_worker)
 
     def on_item_matched(self, item: Dict, rule: Dict, abort_event: Optional[threading.Event] = None, race_lane: int = 0, cart_stop_event: Optional[threading.Event] = None, on_carted: Optional[Callable[[int], None]] = None) -> Optional[Dict]:
         """监控引擎命中商品时的自动加购与下单入口 (严格遵循 self.dry_run 配置)"""

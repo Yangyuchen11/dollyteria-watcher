@@ -1288,146 +1288,21 @@ class DollyteriaMonitor:
                     if worker:
                         self.auto_order.release_worker(worker)
 
-            # m 路错峰双保险竞速（带共享成功/售罄熔断与滞后加购让路熔断）
-            race_stop_event = threading.Event()
-            cart_stop_event = threading.Event()
-            lane_results: List[Optional[Dict]] = [None] * race_threads
-            result_lock = threading.Lock()
-            carted_state = {"count": 0}
-            grace_timer_box: Dict[str, Optional[threading.Timer]] = {"timer": None}
-            max_carted_lanes = min(2, race_threads)
-            cart_grace_sec = 1.0
-            stagger_step = 0.20 if race_threads == 2 else 0.18
-
+            # m 路分阶段接力竞速（加购 -> 结算入口 -> 支付进确认页 -> 最终提交，全阶段瞬时熔断并克隆会话推进）
             logger.info(
-                f"🏎️⚡ [多路错峰竞速启动] 优先规则 [{rule.get('name', '')}] 命中商品 [{pid}] {item.get('title', '')}，"
-                f"启动 {race_threads} 路独立会话错峰竞速（共享成功/全阶段售罄瞬时熔断）！"
+                f"🏎️⚡ [分阶段接力竞速启动] 优先规则 [{rule.get('name', '')}] 命中商品 [{pid}] {item.get('title', '')}，"
+                f"启动 {race_threads} 路分阶段接力竞速（加购→入口→支付→确认全阶段熔断接力）！"
             )
-
-            def _trip_cart_yield(reason_desc: str):
-                with result_lock:
-                    if cart_stop_event.is_set() or race_stop_event.is_set():
-                        return
-                    cart_stop_event.set()
-                logger.info(
-                    f"🛡️ [加购让路熔断] 商品 [{pid}] {reason_desc}，停止其余滞后加购通道以释放同 IP 配额！"
-                )
-
-            def _on_lane_carted(lane_num: int):
-                start_grace_timer = False
-                with result_lock:
-                    carted_state["count"] += 1
-                    cnt = carted_state["count"]
-                    if cnt == 1 and race_threads >= 2 and not cart_stop_event.is_set() and not race_stop_event.is_set():
-                        start_grace_timer = True
-                if cnt >= max_carted_lanes and race_threads > max_carted_lanes:
-                    _trip_cart_yield(f"已有 {cnt} 路成功入车冲刺结算")
-                elif start_grace_timer:
-                    t = threading.Timer(
-                        cart_grace_sec,
-                        lambda: _trip_cart_yield(f"首路入车已超过 {cart_grace_sec:.1f}s 且正在冲刺结算"),
-                    )
-                    t.daemon = True
-                    with result_lock:
-                        if not cart_stop_event.is_set() and not race_stop_event.is_set():
-                            grace_timer_box["timer"] = t
-                            t.start()
-
-            def _run_lane(lane_idx: int, stagger_sec: float):
-                if stagger_sec > 0 and race_stop_event.wait(timeout=stagger_sec):
-                    return
-                if cart_stop_event.is_set():
-                    with result_lock:
-                        lane_results[lane_idx] = {
-                            "success": False,
-                            "aborted": True,
-                            "step": "cart_yield_aborted",
-                            "is_sold_out": False,
-                            "message": "已有其他竞速路率先入车冲刺结算，本路跳过滞后加购以释放同 IP 配额",
-                        }
-                    return
-                lane_worker = None
-                try:
-                    lane_worker = self.auto_order.get_worker()
-                    res = lane_worker.on_item_matched(
-                        item,
-                        rule,
-                        abort_event=race_stop_event,
-                        race_lane=lane_idx + 1,
-                        cart_stop_event=cart_stop_event,
-                        on_carted=_on_lane_carted,
-                    )
-                    should_trip_race = False
-                    reason_txt = ""
-                    with result_lock:
-                        lane_results[lane_idx] = res
-                        is_confirmed_sold_out = bool(res and res.get("is_sold_out"))
-                        if res and (res.get("success") or is_confirmed_sold_out):
-                            if not race_stop_event.is_set():
-                                if res.get("success"):
-                                    reason_txt = "下单成功"
-                                else:
-                                    step_name = res.get("step")
-                                    if step_name == "add_to_cart":
-                                        reason_txt = "加购页确认官方已售罄"
-                                    elif step_name == "confirmation_flow":
-                                        reason_txt = "结算推进确认官方已售罄"
-                                    else:
-                                        reason_txt = "最终确认页确认官方已售罄"
-                                race_stop_event.set()
-                                cart_stop_event.set()
-                                should_trip_race = True
-                    if should_trip_race:
-                        logger.info(
-                            f"🏁 [多路竞速熔断] 商品 [{pid}] 竞速路#{lane_idx + 1} 已率先{reason_txt}，立即熔断其余并发通道！"
-                        )
-                except Exception as e:
-                    logger.error(f"商品 [{pid}] 竞速路#{lane_idx + 1} 执行异常: {e}", exc_info=True)
-                    with result_lock:
-                        lane_results[lane_idx] = {"success": False, "message": str(e)}
-                finally:
-                    if lane_worker:
-                        self.auto_order.release_worker(lane_worker)
-
-            lane_threads = [
-                threading.Thread(
-                    target=_run_lane,
-                    args=(idx, round(stagger_step * idx, 3)),
-                    name=f"RaceLane{idx + 1}_{pid}",
-                    daemon=True,
-                )
-                for idx in range(race_threads)
-            ]
-            for lt in lane_threads:
-                lt.start()
             try:
-                for lt in lane_threads:
-                    lt.join()
-            finally:
-                with result_lock:
-                    gt = grace_timer_box.get("timer")
-                if gt is not None:
-                    gt.cancel()
-
-            # 从多路结果中合并选出唯一权威结论 (成功 > 明确售罄 > 非熔断失败 > 兜底)
-            valid_results = [r for r in lane_results if isinstance(r, dict)]
-            chosen_res: Optional[Dict] = None
-            for r in valid_results:
-                if r.get("success"):
-                    chosen_res = r
-                    break
-            if chosen_res is None:
-                for r in valid_results:
-                    if r.get("is_sold_out"):
-                        chosen_res = r
-                        break
-            if chosen_res is None:
-                for r in valid_results:
-                    if not r.get("aborted"):
-                        chosen_res = r
-                        break
-            if chosen_res is None and valid_results:
-                chosen_res = valid_results[0]
+                chosen_res = self.auto_order.execute_staged_race_checkout(
+                    item_id=pid,
+                    item_title=item.get("title", ""),
+                    race_threads=race_threads,
+                    is_priority=True,
+                )
+            except Exception as e:
+                logger.error(f"商品 [{pid}] 分阶段接力竞速执行异常: {e}", exc_info=True)
+                chosen_res = {"success": False, "message": str(e)}
 
             _finalize_order_result(item, rule, chosen_res)
             return item.get("id"), chosen_res

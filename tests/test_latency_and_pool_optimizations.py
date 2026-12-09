@@ -586,6 +586,106 @@ class TestLatencyAndPoolOptimizations(unittest.TestCase):
         self.assertLessEqual(len(req_warns), 5, f"12 次连续 503 结算警告应被节流，实际输出 {len(req_warns)} 条: {req_warns}")
         self.assertTrue(all("[Auto-Order][竞速路#3]" in m for m in req_warns))
 
+    def test_12_customer_page_sold_out_or_empty_skips_shipping_fallback(self):
+        """验证 GET /cart/customer 被踢回售罄(/cart?item_err=1)或空车页时立即短路，不再盲目访问 /cart/shipping?shipping_no=1"""
+        hook = AutoOrderHook(username="u@example.com", password="pwd", dry_run=False, payment_method="store_pickup")
+        hook.is_logged_in = True
+
+        # 子场景 A: /cart?item_err=1 + 在庫が不足
+        reqs_a = []
+
+        def mock_req_a(method, url, **kwargs):
+            reqs_a.append((method, url))
+            return _make_resp(200, "https://www.dollyteria.com/cart?item_err=1", "<div class='err'>在庫が不足しています</div>")
+
+        hook.session.request = mock_req_a
+        ok_a, msg_a, _ = hook.proceed_to_confirmation("store_pickup")
+        self.assertFalse(ok_a)
+        self.assertIn("item_err=1", msg_a)
+        self.assertEqual(reqs_a, [("GET", "https://www.dollyteria.com/cart/customer")])
+
+        # 子场景 B: 空购物车提示
+        reqs_b = []
+
+        def mock_req_b(method, url, **kwargs):
+            reqs_b.append((method, url))
+            return _make_resp(200, "https://www.dollyteria.com/cart", "<div>カートに商品が入っていません</div>")
+
+        hook.session.request = mock_req_b
+        ok_b, msg_b, _ = hook.proceed_to_confirmation("store_pickup")
+        self.assertFalse(ok_b)
+        self.assertIn("结算入口页异常", msg_b)
+        self.assertEqual(reqs_b, [("GET", "https://www.dollyteria.com/cart/customer")])
+
+    def test_13_execute_on_slot_holds_focus_lock_during_grecaptcha_execute(self):
+        """验证并发签发令牌时 _focus_lock 全程覆盖激活与 grecaptcha.execute，绝不会发生多 Tab 互相抢焦点"""
+        import hooks.auto_order as ao_mod
+
+        provider = RecaptchaTokenProvider()
+        slot_a = _RecaptchaTabSlot("tabA11111111", "ws://slotA")
+        slot_a.is_fresh = True
+        slot_a.is_warmed = True
+        slot_a.sitekey = ao_mod.DEFAULT_RECAPTCHA_SITEKEY
+        slot_a.prepared_at = time.time() - 10.0
+
+        slot_b = _RecaptchaTabSlot("tabB22222222", "ws://slotB")
+        slot_b.is_fresh = True
+        slot_b.is_warmed = True
+        slot_b.sitekey = ao_mod.DEFAULT_RECAPTCHA_SITEKEY
+        slot_b.prepared_at = time.time() - 10.0
+
+        state_lock = threading.Lock()
+        active_focus_count = {"cur": 0, "max": 0}
+
+        class FakeCDPClient:
+            def __init__(self, ws_url, timeout=8.0):
+                self.ws_url = ws_url
+                self.holding_focus = False
+
+            def call(self, method, params=None):
+                if method == "Target.activateTarget":
+                    with state_lock:
+                        if not self.holding_focus:
+                            self.holding_focus = True
+                            active_focus_count["cur"] += 1
+                            active_focus_count["max"] = max(active_focus_count["max"], active_focus_count["cur"])
+                    return {}
+                if method == "Runtime.evaluate":
+                    time.sleep(0.08)
+                    with state_lock:
+                        # 仍在同一把焦点保护区间内，并发绝不能超过 1
+                        active_focus_count["max"] = max(active_focus_count["max"], active_focus_count["cur"])
+                        if self.holding_focus:
+                            self.holding_focus = False
+                            active_focus_count["cur"] -= 1
+                    return {"result": {"value": "T" * 200}}
+                return {}
+
+            def close(self):
+                with state_lock:
+                    if self.holding_focus:
+                        self.holding_focus = False
+                        active_focus_count["cur"] -= 1
+
+        results = []
+
+        def run_slot(slot):
+            with slot.lock:
+                tok = provider._execute_on_slot(slot, ao_mod.DEFAULT_RECAPTCHA_SITEKEY, "submit")
+                results.append(tok)
+
+        with patch.object(ao_mod, "_SimpleCDPClient", FakeCDPClient):
+            t1 = threading.Thread(target=run_slot, args=(slot_a,))
+            t2 = threading.Thread(target=run_slot, args=(slot_b,))
+            t1.start()
+            t2.start()
+            t1.join(timeout=5.0)
+            t2.join(timeout=5.0)
+
+        self.assertEqual(len(results), 2)
+        self.assertTrue(all(len(t) == 200 for t in results))
+        self.assertEqual(active_focus_count["max"], 1, "并发签发过程中 _focus_lock 必须串行保护到 grecaptcha.execute 结束")
+
 
 if __name__ == "__main__":
     unittest.main()

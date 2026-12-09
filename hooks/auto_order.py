@@ -786,22 +786,22 @@ class RecaptchaTokenProvider:
                             ],
                         )
 
-                    warmup_expr = (
-                        f"new Promise((resolve) => {{"
-                        f"  if (!window.grecaptcha || !window.grecaptcha.execute) {{ resolve(''); return; }}"
-                        f"  setTimeout(() => {{"
-                        f"    window.grecaptcha.ready(() => {{"
-                        f"      window.grecaptcha.execute('{sitekey}', {{action: 'pageview'}})"
-                        f"        .then(t => resolve(t || '')).catch(() => resolve(''));"
-                        f"    }});"
-                        f"  }}, 180);"
-                        f"}})"
-                    )
-                    w_res = cdp.call("Runtime.evaluate", {
-                        "expression": warmup_expr,
-                        "awaitPromise": True,
-                        "returnByValue": True,
-                    })
+                        warmup_expr = (
+                            f"new Promise((resolve) => {{"
+                            f"  if (!window.grecaptcha || !window.grecaptcha.execute) {{ resolve(''); return; }}"
+                            f"  setTimeout(() => {{"
+                            f"    window.grecaptcha.ready(() => {{"
+                            f"      window.grecaptcha.execute('{sitekey}', {{action: 'pageview'}})"
+                            f"        .then(t => resolve(t || '')).catch(() => resolve(''));"
+                            f"    }});"
+                            f"  }}, 180);"
+                            f"}})"
+                        )
+                        w_res = cdp.call("Runtime.evaluate", {
+                            "expression": warmup_expr,
+                            "awaitPromise": True,
+                            "returnByValue": True,
+                        })
                     w_tok = w_res.get("result", {}).get("value", "")
                     if isinstance(w_tok, str) and len(w_tok) > 100:
                         slot.is_warmed = True
@@ -1117,19 +1117,19 @@ class RecaptchaTokenProvider:
                 except Exception:
                     pass
 
-            expr = (
-                f"new Promise((resolve, reject) => {{"
-                f"  if (!window.grecaptcha || !window.grecaptcha.execute) {{ reject('not_ready'); return; }}"
-                f"  window.grecaptcha.ready(() => {{"
-                f"    window.grecaptcha.execute('{sitekey}', {{action: '{action}'}}).then(resolve).catch(reject);"
-                f"  }});"
-                f"}})"
-            )
-            res = cdp.call("Runtime.evaluate", {
-                "expression": expr,
-                "awaitPromise": True,
-                "returnByValue": True,
-            })
+                expr = (
+                    f"new Promise((resolve, reject) => {{"
+                    f"  if (!window.grecaptcha || !window.grecaptcha.execute) {{ reject('not_ready'); return; }}"
+                    f"  window.grecaptcha.ready(() => {{"
+                    f"    window.grecaptcha.execute('{sitekey}', {{action: '{action}'}}).then(resolve).catch(reject);"
+                    f"  }});"
+                    f"}})"
+                )
+                res = cdp.call("Runtime.evaluate", {
+                    "expression": expr,
+                    "awaitPromise": True,
+                    "returnByValue": True,
+                })
             token = res.get("result", {}).get("value", "")
             if isinstance(token, str) and len(token) > 100:
                 slot.is_fresh = True
@@ -1322,7 +1322,7 @@ class RecaptchaTokenProvider:
         sitekey: str = DEFAULT_RECAPTCHA_SITEKEY,
         action: str = "submit",
         defer_release: bool = False,
-        hold_timeout_sec: float = 15.0,
+        hold_timeout_sec: float = 45.0,
     ) -> Tuple[str, Optional[_RecaptchaTabSlot]]:
         """
         借用独立预热 Tab 实时签发一枚 0 秒账龄的全新 Google reCAPTCHA v3 令牌：
@@ -1395,7 +1395,7 @@ class RecaptchaTokenProvider:
         max_age_sec: float = 45.0,
     ) -> str:
         """获取全新的 Google reCAPTCHA v3 令牌 (从已预热就绪的独立 Tab 中实时秒签)"""
-        token, _ = self.acquire_token(sitekey=sitekey, action=action, defer_release=False, hold_timeout_sec=15.0)
+        token, _ = self.acquire_token(sitekey=sitekey, action=action, defer_release=False, hold_timeout_sec=45.0)
         return token
 
     def test_token_generation(self, sitekey: str = DEFAULT_RECAPTCHA_SITEKEY, action: str = "submit") -> Dict:
@@ -2237,7 +2237,7 @@ class AutoOrderHook:
         for h in ["sec-ch-ua", "sec-ch-ua-mobile", "sec-ch-ua-platform"]:
             self.session.headers.pop(h, None)
 
-    def _safe_request(self, method: str, url: str, max_retries: Optional[int] = None, retry_delay: Optional[float] = None, abort_event: Optional[threading.Event] = None, **kwargs) -> Optional[requests.Response]:
+    def _safe_request(self, method: str, url: str, max_retries: Optional[int] = None, retry_delay: Optional[float] = None, abort_event: Optional[threading.Event] = None, stage_label: str = "结算推进", **kwargs) -> Optional[requests.Response]:
         """带有 503/繁忙/网络抖动迅速重试的 HTTP 请求包装器 (默认继承 auto_order.max_retries，如 35 次)"""
         retries = self.max_retries if max_retries is None else int(max_retries)
         delay = self.retry_delay if retry_delay is None else retry_delay
@@ -2256,7 +2256,7 @@ class AutoOrderHook:
                         return None
                     if attempt < retries:
                         if self._should_log_retry(attempt, retries, last_retry_log_ts):
-                            logger.warning(f"{prefix} 结算推进 {url} 遇到繁忙 ({resp.status_code}/排队)，正在迅速重试 (第 {attempt + 1}/{retries} 次)...")
+                            logger.warning(f"{prefix} {stage_label} {url} 遇到繁忙 ({resp.status_code}/排队)，正在迅速重试 (第 {attempt + 1}/{retries} 次)...")
                             last_retry_log_ts = time.time()
                         if abort_event is not None:
                             if abort_event.wait(timeout=delay):
@@ -2270,7 +2270,7 @@ class AutoOrderHook:
                     return None
                 if attempt < retries:
                     if self._should_log_retry(attempt, retries, last_retry_log_ts):
-                        logger.warning(f"{prefix} 结算推进 {url} 网络异常 ({e})，正在迅速重试 (第 {attempt + 1}/{retries} 次)...")
+                        logger.warning(f"{prefix} {stage_label} {url} 网络异常 ({e})，正在迅速重试 (第 {attempt + 1}/{retries} 次)...")
                         last_retry_log_ts = time.time()
                     if abort_event is not None:
                         if abort_event.wait(timeout=delay):
@@ -2660,6 +2660,7 @@ class AutoOrderHook:
                             max_retries=8,
                             retry_delay=min(delay, 0.12),
                             abort_event=abort_event,
+                            stage_label="核验购物车",
                             timeout=(2.5, 4.0),
                         )
                         if cart_check_resp and cart_check_resp.status_code == 200:
@@ -2817,6 +2818,21 @@ class AutoOrderHook:
                     return False, "结算会员登录请求超时或官网繁忙", None
                 text_cust = r_cust.content.decode("utf-8", "ignore")
                 soup_cust = BeautifulSoup(text_cust, "html.parser")
+
+            cust_url = r_cust.url or ""
+            cust_reason, cust_sold_out = self._extract_cart_error_reason(text_cust)
+            cust_item_err = "item_err=1" in cust_url
+            cust_empty_cart = any(
+                m in text_cust for m in [
+                    "カートに商品が入っていません",
+                    "カートの中に商品はありません",
+                    "ショッピングカートに商品はありません",
+                    "カートは空",
+                ]
+            )
+            if cust_sold_out or cust_item_err or cust_empty_cart:
+                detail_suffix = f" ({cust_reason})" if cust_reason else ""
+                return False, f"结算入口页异常，当前页面: {cust_url}{detail_suffix}", r_cust
 
             # 2. 检查是否已在配送与支付方式选择页 (已登录常规场景下 GET /cart/customer 会直接 302 抵达 /cart/shipping 并返回支付表单)
             shipping_select_form = soup_cust.find("form", action=lambda a: a and "shipping-list" in a)

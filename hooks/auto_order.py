@@ -324,6 +324,43 @@ class RecaptchaTokenProvider:
         except Exception as e:
             logger.debug(f"[reCAPTCHA] 写入 signin 禁用配置跳过: {e}")
 
+    @staticmethod
+    def _ensure_normal_window_placement(profile_base: str):
+        """修正历史残留的屏幕外负坐标 (-32000,-32000)，避免无头/隐藏实例被 Google BotGuard 判定为异常屏幕外窗口"""
+        try:
+            pref_path = os.path.join(profile_base, "Default", "Preferences")
+            if not os.path.isfile(pref_path):
+                return
+            with open(pref_path, "r", encoding="utf-8") as f:
+                prefs = json.load(f)
+            if not isinstance(prefs, dict):
+                return
+            bp = prefs.get("browser")
+            if not isinstance(bp, dict):
+                return
+            wp = bp.get("window_placement")
+            if not isinstance(wp, dict):
+                return
+            left_val = int(wp.get("left", 0) or 0)
+            top_val = int(wp.get("top", 0) or 0)
+            if left_val < -5000 or top_val < -5000:
+                bp["window_placement"] = {
+                    "bottom": 960,
+                    "left": 80,
+                    "maximized": False,
+                    "right": 1360,
+                    "top": 60,
+                    "work_area_bottom": 1040,
+                    "work_area_left": 0,
+                    "work_area_right": 1920,
+                    "work_area_top": 0,
+                }
+                prefs["browser"] = bp
+                with open(pref_path, "w", encoding="utf-8") as f:
+                    json.dump(prefs, f, ensure_ascii=False)
+        except Exception as e:
+            logger.debug(f"[reCAPTCHA] 修正 window_placement 坐标跳过: {e}")
+
     @classmethod
     def _is_google_trust_domain(cls, domain: str) -> bool:
         """判断 Cookie 域名是否属于 Google / YouTube 信任体系"""
@@ -588,6 +625,15 @@ class RecaptchaTokenProvider:
                     Object.defineProperty(document, 'hidden', { get: () => false, configurable: true });
                     Object.defineProperty(document, 'visibilityState', { get: () => 'visible', configurable: true });
                     Object.defineProperty(document, 'webkitVisibilityState', { get: () => 'visible', configurable: true });
+                }
+                if (typeof document.hasFocus === 'function' && !document.hasFocus.__dollyPatched) {
+                    const focusFn = function() { return true; };
+                    focusFn.__dollyPatched = true;
+                    try {
+                        Object.defineProperty(Document.prototype, 'hasFocus', { value: focusFn, configurable: true, writable: true });
+                    } catch (e) {
+                        try { document.hasFocus = focusFn; } catch (e2) {}
+                    }
                 }
 
                 // 4. 仅当 WebGL 暴露出容器软件渲染特征（SwiftShader / llvmpipe）时替换为与系统一致的硬件显卡描述，保留真实 GPU 原值
@@ -892,6 +938,7 @@ class RecaptchaTokenProvider:
                     # 始终锁定并使用持久化 Profile 目录，彻底杜绝白板临时目录遭 Google v3 扣分惩罚
                     self._user_data_dir = profile_base
                     self._is_temp_profile = False
+                    self._ensure_normal_window_placement(profile_base)
                     if os.name != "nt":
                         self._ensure_headless_signin_disabled(profile_base)
                 except Exception as e:
@@ -901,7 +948,7 @@ class RecaptchaTokenProvider:
                     self._is_temp_profile = True
                 self._sitekey = sitekey
 
-                win_pos_arg = "--window-position=-32000,-32000" if os.name == "nt" else "--window-position=0,0"
+                win_pos_arg = "--window-position=80,60" if os.name == "nt" else "--window-position=0,0"
                 args = [
                     exe,
                     f"--remote-debugging-port={self._port}",
@@ -1879,11 +1926,11 @@ class RecaptchaTokenProvider:
             if cdp:
                 cdp.close()
 
-    def ensure_prewarm_healthy(self, max_age_sec: float = 180.0, background: bool = True):
+    def ensure_prewarm_healthy(self, max_age_sec: float = 180.0, background: bool = True, repair_only: bool = False):
         """
         临战前或巡检期主动核验预热池健康状态：
         1. 补齐因启动超时或异常掉线的标签页至 _target_pool_size
-        2. 修复 !is_fresh 异常槽位，并对超过 max_age_sec 的老旧槽位进行平滑重预热
+        2. 修复 !is_fresh 异常槽位；当 repair_only=False 时才对超过 max_age_sec 的老旧槽位进行重预热，避免保存配置时无谓刷新健康 Tab
         3. 对健康空闲槽位注入光标微动熵保持活跃
         """
         def _heal():
@@ -1900,7 +1947,7 @@ class RecaptchaTokenProvider:
                         if not s.is_fresh:
                             s.is_preparing = True
                             repair_slots.append(s)
-                        elif (now - s.prepared_at) > max_age_sec:
+                        elif (not repair_only) and (now - s.prepared_at) > max_age_sec:
                             s.is_preparing = True
                             aged_slots.append(s)
                         else:
@@ -1921,8 +1968,9 @@ class RecaptchaTokenProvider:
                     finally:
                         s.is_preparing = False
 
+                touch_interval = 60.0 if repair_only else 20.0
                 for s in healthy_idle_slots:
-                    if not s.in_use and not s.is_preparing and (time.time() - getattr(s, "last_touch_at", 0)) > 20:
+                    if not s.in_use and not s.is_preparing and (time.time() - getattr(s, "last_touch_at", 0)) > touch_interval:
                         with s.lock:
                             if not s.in_use and s.is_fresh:
                                 self._touch_slot_keepalive(s)
@@ -2129,6 +2177,8 @@ class AutoOrderHook:
         self._pool_owner: Optional['AutoOrderHook'] = None
         self._current_race_lane: int = 0
         self._session_customer_primed: bool = False
+        self._last_primed_at: float = 0.0
+        self._prime_lock = threading.Lock()
 
     def _log_prefix(self) -> str:
         """返回带竞速路编号的统一日志前缀，便于多线程并发时区分各进程/线程"""
@@ -2295,7 +2345,10 @@ class AutoOrderHook:
         try:
             provider = RecaptchaTokenProvider.get_instance()
             provider.start_prewarm(pool_size=target_count)
-            provider.ensure_prewarm_healthy(max_age_sec=180.0 if force_refresh else 150.0, background=True)
+            if force_refresh:
+                provider.ensure_prewarm_healthy(max_age_sec=7200.0, background=True)
+            else:
+                provider.ensure_prewarm_healthy(repair_only=True, background=True)
         except Exception as e:
             logger.debug(f"[Auto-Order] 启动 reCAPTCHA 预热异常: {e}")
 
@@ -2382,6 +2435,166 @@ class AutoOrderHook:
         t = threading.Thread(target=_prewarm, name="WorkerPreloadThread", daemon=True)
         t.start()
         return t
+
+    def prime_pre_drop_checkout_cache(self, candidate_item_ids: List[str]) -> Dict:
+        """
+        定点开抢前 5 分钟自动临战热身（完全不调用 reCAPTCHA，0 风控消耗）：
+        1. 强制刷新全部备用会话确保 PHP Session 为全新热态；
+        2. 借用当前在库靶标依次走完 add_to_cart -> GET /cart/customer -> /cart/shipping -> /cart/confirm -> clear_cart，
+           不仅同步刷新 _shared_shipping_params 表单缓存，还让主实例与每个备用 Worker 的 PHPSESSID
+           均完成 /cart/customer 预置 (_session_customer_primed=True)，开抢即可直接 1-step POST /cart/shipping！
+        """
+        if self._is_standby_worker or not self.username or not self.password:
+            return {"success": False, "reason": "no_credentials", "primed_workers": 0}
+        if AutoOrderHook.is_checkout_active():
+            return {"success": False, "reason": "checkout_active", "primed_workers": 0}
+        if not self._prime_lock.acquire(blocking=False):
+            return {"success": False, "reason": "already_running", "primed_workers": 0}
+
+        try:
+            t = self.preload_standby_workers(force_refresh=True)
+            if t:
+                t.join(timeout=25.0)
+
+            candidates: List[str] = []
+            seen_cids = set()
+            for raw_id in (candidate_item_ids or []):
+                cid = str(raw_id or "").strip()
+                if cid and cid not in seen_cids:
+                    seen_cids.add(cid)
+                    candidates.append(cid)
+            if not candidates:
+                return {"success": False, "reason": "no_candidates", "primed_workers": 0}
+            if AutoOrderHook.is_checkout_active():
+                return {"success": False, "reason": "checkout_active", "primed_workers": 0}
+
+            self_acquired = False
+            with self._pool_lock:
+                if not self._is_busy:
+                    self._is_busy = True
+                    self_acquired = True
+
+            chosen_item_id = ""
+            primed_count = 0
+            if self_acquired:
+                try:
+                    if not self.is_logged_in:
+                        self.login()
+                    for cid in candidates:
+                        if AutoOrderHook.is_checkout_active():
+                            break
+                        ok_c, _, _ = self.add_to_cart(cid, max_retries=2)
+                        if not ok_c:
+                            continue
+                        prev_cache = copy.deepcopy(self._cached_shipping_params)
+                        self._cached_shipping_params = None
+                        ok_p, _, _ = self.proceed_to_confirmation(payment_method=self.payment_method)
+                        if ok_p and self._cached_shipping_params:
+                            chosen_item_id = cid
+                            self.update_shared_shipping_params(self._cached_shipping_params)
+                            primed_count += 1
+                            break
+                        if prev_cache:
+                            self._cached_shipping_params = prev_cache
+                        self.clear_cart(quiet_if_empty=True, max_retries=2)
+                finally:
+                    try:
+                        self.clear_cart(quiet_if_empty=True, max_retries=2)
+                    except Exception:
+                        pass
+                    with self._pool_lock:
+                        self._is_busy = False
+
+            if not chosen_item_id or not self._shared_shipping_params:
+                return {"success": False, "reason": "prime_master_failed", "primed_workers": primed_count}
+
+            with self._pool_lock:
+                max_iters = len(self._standby_workers)
+
+            for step_i in range(max_iters):
+                if AutoOrderHook.is_checkout_active():
+                    break
+                target_w = None
+                with self._pool_lock:
+                    for idx, w in enumerate(self._standby_workers):
+                        if getattr(w, "is_logged_in", False) and not getattr(w, "_session_customer_primed", False):
+                            target_w = self._standby_workers.pop(idx)
+                            target_w._is_busy = True
+                            break
+                if target_w is None:
+                    break
+                try:
+                    target_w._cached_shipping_params = None
+                    ok_wc, _, _ = target_w.add_to_cart(chosen_item_id, max_retries=2)
+                    if ok_wc:
+                        ok_wp, _, _ = target_w.proceed_to_confirmation(payment_method=self.payment_method)
+                        if ok_wp and getattr(target_w, "_session_customer_primed", False):
+                            primed_count += 1
+                finally:
+                    try:
+                        target_w.clear_cart(quiet_if_empty=True, max_retries=2)
+                    except Exception:
+                        pass
+                    if not getattr(target_w, "_cached_shipping_params", None) and self._shared_shipping_params:
+                        target_w._cached_shipping_params = copy.deepcopy(self._shared_shipping_params)
+                    self.release_worker(target_w)
+                if step_i < max_iters - 1:
+                    time.sleep(0.2)
+
+            self._last_primed_at = time.time()
+            logger.info(
+                f"⚡ [临战缓存预热] 已自动完成结算直达参数缓存与 {primed_count} 个抢购会话热身 "
+                f"(靶标 #{chosen_item_id}，购物车已清空，0 风控消耗)！"
+            )
+            return {"success": True, "primed_workers": primed_count, "item_id": chosen_item_id}
+        finally:
+            self._prime_lock.release()
+
+    def keepalive_primed_sessions(self) -> int:
+        """在临战 60 秒对已完成缓存热身的主会话及所有备用会话执行轻量清车心跳保活（不替换原有 PHPSESSID）"""
+        if self._is_standby_worker or AutoOrderHook.is_checkout_active() or not self.username or not self.password:
+            return 0
+        touched = 0
+
+        self_acquired = False
+        with self._pool_lock:
+            if not self._is_busy and self.is_logged_in:
+                self._is_busy = True
+                self_acquired = True
+        if self_acquired:
+            try:
+                self.clear_cart(quiet_if_empty=True, max_retries=1)
+                touched += 1
+            except Exception:
+                pass
+            finally:
+                with self._pool_lock:
+                    self._is_busy = False
+
+        with self._pool_lock:
+            max_iters = len(self._standby_workers)
+        visited = set()
+        for _ in range(max_iters):
+            if AutoOrderHook.is_checkout_active():
+                break
+            target_w = None
+            with self._pool_lock:
+                for idx, w in enumerate(self._standby_workers):
+                    if id(w) not in visited and getattr(w, "is_logged_in", False):
+                        visited.add(id(w))
+                        target_w = self._standby_workers.pop(idx)
+                        target_w._is_busy = True
+                        break
+            if target_w is None:
+                break
+            try:
+                target_w.clear_cart(quiet_if_empty=True, max_retries=1)
+                touched += 1
+            except Exception:
+                pass
+            finally:
+                self.release_worker(target_w)
+        return touched
 
     def get_worker(self) -> 'AutoOrderHook':
         """

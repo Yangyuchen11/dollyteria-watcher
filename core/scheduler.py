@@ -109,6 +109,41 @@ class DollyteriaScheduler:
         if hasattr(self.monitor, "start_burst_probes"):
             self.monitor.start_burst_probes(dur)
 
+    def _run_pre_drop_cache_prime(self, next_label: str, rem_drop_sec: int) -> Optional[Dict]:
+        """在定点开抢前 5 分钟自动挑选在库靶标跑通一次空签结算流，刷新表单缓存并热身全员 PHPSESSID"""
+        ao = getattr(self.monitor, "auto_order", None)
+        ao_cfg = self.monitor.config.get("auto_order", {})
+        if not ao or not ao_cfg.get("enabled", False):
+            return None
+        if not getattr(ao, "username", "") or not getattr(ao, "password", ""):
+            return None
+
+        if hasattr(self.monitor, "compute_dynamic_standby_workers"):
+            ao.standby_workers_count = self.monitor.compute_dynamic_standby_workers(self.monitor.config)
+
+        candidates = []
+        try:
+            in_stock = self.monitor.scraper.fetch_new_arrivals(num=20, in_stock_only=True)
+            candidates = [
+                str(it["id"]).strip()
+                for it in reversed(in_stock or [])
+                if isinstance(it, dict) and it.get("id")
+            ][:5]
+        except Exception as e:
+            logger.debug(f"临战 5 分钟获取在库靶标列表异常: {e}")
+        if not candidates:
+            candidates = ["603472"]
+
+        logger.info(
+            f"⏳ 距离定点上新 [{next_label}] 剩余 {rem_drop_sec} 秒 (临战 5 分钟预热)，"
+            f"自动获取结算直达缓存并热身全部抢购会话 (不触发 reCAPTCHA)..."
+        )
+        try:
+            return ao.prime_pre_drop_checkout_cache(candidates)
+        except Exception as e:
+            logger.warning(f"临战 5 分钟缓存预热执行异常: {e}")
+            return None
+
     def _run_loop(self):
         """调度主循环：每秒唤醒一次评估时间"""
         while self.running:
@@ -161,22 +196,59 @@ class DollyteriaScheduler:
                 # 阶段 1 (临战 60 秒)：在定点上新前整整 1 分钟 (如 20:59:00)，强制对全部备用 Worker 会话执行重新登录与心跳保鲜
                 # 彻底消除因白天闲置 1~2 小时导致的 PHP Session 冷失效，确保 21:00 开跑时全部 Session 与 TCP 连接均为最新热态
                 next_label, rem_drop_sec = self._get_next_drop_info()
+
+                # 阶段 0 (临战 5 分钟)：自动跑通一次零风控加购->结算确认页预热，刷新直达表单缓存并激活全员 PHPSESSID 极速直达态
+                if next_label and 90 <= rem_drop_sec <= 315:
+                    prime_5m_marker = f"{today_str}_{next_label}_prime5m"
+                    if prime_5m_marker not in self._prewarmed_drop_markers:
+                        ao_cfg = self.monitor.config.get("auto_order", {})
+                        ao_inst = getattr(self.monitor, "auto_order", None)
+                        if ao_inst and ao_cfg.get("enabled", False) and getattr(ao_inst, "username", "") and getattr(ao_inst, "password", ""):
+                            self._prewarmed_drop_markers.add(prime_5m_marker)
+                            threading.Thread(
+                                target=self._run_pre_drop_cache_prime,
+                                args=(next_label, rem_drop_sec),
+                                name="PreDropCachePrime",
+                                daemon=True,
+                            ).start()
+
                 if next_label and 45 <= rem_drop_sec <= 65:
                     prewarm_60s_marker = f"{today_str}_{next_label}_warm60s"
                     if prewarm_60s_marker not in self._prewarmed_drop_markers:
                         self._prewarmed_drop_markers.add(prewarm_60s_marker)
-                        logger.info(f"⏳ 距离定点上新 [{next_label}] 剩余 {rem_drop_sec} 秒 (临战保鲜期)，强制执行备用 Worker 会话刷新、购物车预清理与风控池自愈...")
                         if hasattr(self.monitor, "auto_order") and self.monitor.auto_order:
                             ao = self.monitor.auto_order
                             if hasattr(self.monitor, "compute_dynamic_standby_workers"):
                                 ao.standby_workers_count = self.monitor.compute_dynamic_standby_workers(self.monitor.config)
-                            ao.preload_standby_workers(force_refresh=True)
-                            if getattr(ao, "username", "") and getattr(ao, "password", ""):
+                            recently_primed = bool(
+                                (time.time() - getattr(ao, "_last_primed_at", 0.0)) < 600.0
+                                and getattr(ao, "_shared_shipping_params", None)
+                            )
+                            if recently_primed:
+                                logger.info(
+                                    f"⏳ 距离定点上新 [{next_label}] 剩余 {rem_drop_sec} 秒 (临战保鲜期)，"
+                                    f"保留 T-5min 已热身会话与直达缓存，执行轻量心跳与风控池自愈..."
+                                )
+                                ao.preload_standby_workers(force_refresh=False)
+                                try:
+                                    from hooks.auto_order import RecaptchaTokenProvider
+                                    RecaptchaTokenProvider.get_instance().ensure_prewarm_healthy(max_age_sec=7200.0, background=True)
+                                except Exception:
+                                    pass
                                 threading.Thread(
-                                    target=lambda: ao.clear_cart(quiet_if_empty=True),
-                                    name="PreDropClearCart",
+                                    target=ao.keepalive_primed_sessions,
+                                    name="PreDropKeepaliveCart",
                                     daemon=True,
                                 ).start()
+                            else:
+                                logger.info(f"⏳ 距离定点上新 [{next_label}] 剩余 {rem_drop_sec} 秒 (临战保鲜期)，强制执行备用 Worker 会话刷新、购物车预清理与风控池自愈...")
+                                ao.preload_standby_workers(force_refresh=True)
+                                if getattr(ao, "username", "") and getattr(ao, "password", ""):
+                                    threading.Thread(
+                                        target=lambda: ao.clear_cart(quiet_if_empty=True),
+                                        name="PreDropClearCart",
+                                        daemon=True,
+                                    ).start()
 
                 # 阶段 2 (临战 15 秒)：平滑就绪与差额补齐校验
                 if next_label and 5 <= rem_drop_sec <= 15:

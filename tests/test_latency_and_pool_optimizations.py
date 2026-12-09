@@ -1090,6 +1090,173 @@ class TestLatencyAndPoolOptimizations(unittest.TestCase):
         self.assertLess(elapsed, 0.35, f"路#1 应携带第1枚令牌即刻发车成交，不应等待慢速第2枚令牌 (耗时 {elapsed:.2f}s)")
         fake_provider.mark_token_outcome.assert_any_call("tok_fast_1", success=True)
 
+    def test_20_anti_downgrade_stealth_focus_window_pos_and_repair_only_prewarm(self):
+        """验证反降分加固：补齐 hasFocus()、修复 -32000 屏幕外坐标、且普通 preload_standby_workers(force_refresh=False) 不强刷健康 Tab"""
+        import json as _json
+        import shutil as _shutil
+
+        stealth_js = RecaptchaTokenProvider._build_stealth_js()
+        self.assertIn("hasFocus", stealth_js)
+
+        tmp_prof = tempfile.mkdtemp(prefix="dolly_wp_test_")
+        try:
+            default_dir = os.path.join(tmp_prof, "Default")
+            os.makedirs(default_dir, exist_ok=True)
+            pref_path = os.path.join(default_dir, "Preferences")
+            with open(pref_path, "w", encoding="utf-8") as f:
+                _json.dump({
+                    "intl": {"accept_languages": "ja-JP"},
+                    "browser": {
+                        "window_placement": {
+                            "left": -32000,
+                            "top": -32000,
+                            "right": -30720,
+                            "bottom": -31100,
+                            "maximized": False,
+                        }
+                    },
+                }, f)
+
+            RecaptchaTokenProvider._ensure_normal_window_placement(tmp_prof)
+            with open(pref_path, "r", encoding="utf-8") as f:
+                updated = _json.load(f)
+            self.assertEqual(updated["intl"]["accept_languages"], "ja-JP")
+            self.assertEqual(updated["browser"]["window_placement"]["left"], 80)
+            self.assertEqual(updated["browser"]["window_placement"]["top"], 60)
+        finally:
+            _shutil.rmtree(tmp_prof, ignore_errors=True)
+
+        provider = RecaptchaTokenProvider()
+        now = time.time()
+        s_broken = _RecaptchaTabSlot("brk111111", "ws://brk")
+        s_broken.is_fresh = False
+
+        s_healthy_old = _RecaptchaTabSlot("hld222222", "ws://hld")
+        s_healthy_old.is_fresh = True
+        s_healthy_old.prepared_at = now - 500.0
+        s_healthy_old.last_touch_at = now - 90.0
+
+        provider._slots = [s_broken, s_healthy_old]
+        provider._ensure_browser_and_pool_ready = MagicMock(return_value=True)
+        prepared_ids = []
+        touched_ids = []
+
+        def fake_prepare(slot, sitekey, force_navigate=False):
+            prepared_ids.append(slot.target_id)
+            slot.is_fresh = True
+            slot.prepared_at = time.time()
+            return True
+
+        def fake_touch(slot):
+            touched_ids.append(slot.target_id)
+            slot.last_touch_at = time.time()
+
+        provider._prepare_slot = fake_prepare
+        provider._touch_slot_keepalive = fake_touch
+
+        provider.ensure_prewarm_healthy(max_age_sec=150.0, background=False, repair_only=True)
+        self.assertEqual(prepared_ids, ["brk111111"], "repair_only=True 仅修复掉线 Tab，绝不重载已健康就绪 Tab")
+        self.assertEqual(touched_ids, ["hld222222"])
+
+        mock_prov = MagicMock()
+        ao = AutoOrderHook(username="", password="", standby_workers=2)
+        with patch.object(RecaptchaTokenProvider, "get_instance", return_value=mock_prov):
+            ao.preload_standby_workers(force_refresh=False)
+        mock_prov.ensure_prewarm_healthy.assert_called_once_with(repair_only=True, background=True)
+
+    def test_21_pre_drop_5min_prime_caches_and_primes_all_standby_sessions_without_recaptcha(self):
+        """验证 T-5min 自动临战预热：挑中在库靶标跑通结算缓存并热身主实例+全部备用会话，0 次调用 reCAPTCHA，且 T-60s 保留热态会话"""
+        import requests
+        from core.scheduler import DollyteriaScheduler
+
+        with patch.object(AutoOrderHook, "preload_standby_workers"), \
+             patch.object(AutoOrderHook, "login", return_value=(True, "ok")):
+            monitor = DollyteriaMonitor()
+        monitor.config["watches"] = []
+        monitor.config["auto_order"]["enabled"] = True
+        monitor.config["schedule"] = {"enabled": True, "drop_times": ["21:00:00"], "burst_duration_sec": 60}
+
+        ao = AutoOrderHook(
+            username="u@example.com",
+            password="pwd",
+            dry_run=False,
+            payment_method="store_pickup",
+            retry_delay=0.01,
+            max_retries=5,
+            standby_workers=2,
+        )
+        monitor.auto_order = ao
+        monitor.scraper.fetch_new_arrivals = MagicMock(
+            return_value=[{"id": "999002", "title": "InStock"}, {"id": "999001", "title": "SoldOut"}]
+        )
+
+        shipping_html = """
+        <html><body>
+            <form action="https://www.dollyteria.com/cart/shipping" method="post">
+                <select name="delivery[1][shipping_list]"><option value="99999999" selected>自宅</option></select>
+                <select name="delivery[1][shipping_method]"><option value="1" selected>佐川急便</option></select>
+                <input type="radio" name="pay_procedure" id="pay8" value="8" /><label for="pay8">店頭支払</label>
+            </form>
+        </body></html>
+        """
+        confirm_html = "<html><body><h1>ご購入内容の最終確認</h1><input type='checkbox' name='policy_agree' /></body></html>"
+
+        def fake_post(sess, url, data=None, **kwargs):
+            if "/product/999001" in url:
+                return _make_resp(200, "https://www.dollyteria.com/product/999001", "<div>売り切れ</div>")
+            if "/product/999002" in url:
+                return _make_resp(200, "https://www.dollyteria.com/cart", "<html>カートの中身 999002 レジに進む</html>")
+            return _make_resp(200, url, "")
+
+        def fake_req(sess, method, url, **kwargs):
+            if "/cart/customer" in url:
+                return _make_resp(200, "https://www.dollyteria.com/cart/shipping", shipping_html)
+            if "/cart/shipping" in url:
+                return _make_resp(200, "https://www.dollyteria.com/cart/confirm", confirm_html)
+            if url.endswith("/cart"):
+                return _make_resp(200, "https://www.dollyteria.com/cart", "<form><input type='submit' name='cart_remove_999002' value='削除' /></form>")
+            return _make_resp(200, url, "")
+
+        fake_provider = MagicMock()
+        fake_provider.browser_user_agent = "Mozilla/5.0"
+
+        def fake_login(self_w, username=None, password=None):
+            self_w.is_logged_in = True
+            return True, "ok"
+
+        scheduler = DollyteriaScheduler(monitor)
+        with patch.object(RecaptchaTokenProvider, "get_instance", return_value=fake_provider), \
+             patch.object(AutoOrderHook, "login", autospec=True, side_effect=fake_login), \
+             patch.object(requests.Session, "post", autospec=True, side_effect=fake_post), \
+             patch.object(requests.Session, "request", autospec=True, side_effect=fake_req):
+            ao.is_logged_in = True
+            res = scheduler._run_pre_drop_cache_prime("21:00:00", 300)
+
+            self.assertIsNotNone(res)
+            self.assertTrue(res["success"], f"T-5min 预热应成功: {res}")
+            self.assertEqual(res["item_id"], "999002")
+            self.assertEqual(res["primed_workers"], 3)
+            self.assertTrue(ao._session_customer_primed)
+            self.assertIsNotNone(ao._shared_shipping_params)
+            self.assertGreater(ao._last_primed_at, 0.0)
+            self.assertEqual(len(ao._standby_workers), 2)
+            for w in ao._standby_workers:
+                self.assertTrue(w._session_customer_primed)
+                self.assertIsNotNone(w._cached_shipping_params)
+            self.assertEqual(fake_provider.get_token.call_count, 0, "临战缓存预热绝不可消耗 reCAPTCHA 令牌")
+
+            # 模拟到达 T-60s：验证保留原有热态备用会话，不重新登录替换
+            original_workers = list(ao._standby_workers)
+            recently_primed = bool((time.time() - getattr(ao, "_last_primed_at", 0.0)) < 600.0 and getattr(ao, "_shared_shipping_params", None))
+            self.assertTrue(recently_primed)
+            t_60 = ao.preload_standby_workers(force_refresh=False)
+            if t_60:
+                t_60.join(timeout=3.0)
+            touched = ao.keepalive_primed_sessions()
+            self.assertEqual(touched, 3)
+            self.assertEqual([id(w) for w in ao._standby_workers], [id(w) for w in original_workers])
+            self.assertTrue(all(w._session_customer_primed for w in ao._standby_workers))
+
 
 if __name__ == "__main__":
     unittest.main()

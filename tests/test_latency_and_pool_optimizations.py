@@ -460,7 +460,7 @@ class TestLatencyAndPoolOptimizations(unittest.TestCase):
         """
         confirm_html = "<html><body><h1>ご購入内容の最終確認</h1><form action='https://www.dollyteria.com/cart/confirm'><input type='checkbox' name='policy_agree' /></form></body></html>"
 
-        stage_hits = {"s2_sess": set(), "s3_sess": set(), "s4_sess": set(), "s2_calls": 0, "s3_calls": 0, "s4_calls": 0}
+        stage_hits = {"s2_sess": set(), "s3_sess": set(), "s4_sess": set(), "s4_tokens_by_thread": {}, "s2_calls": 0, "s3_calls": 0, "s4_calls": 0}
         call_lock = threading.Lock()
 
         def fake_post(sess, url, data=None, **kwargs):
@@ -489,6 +489,9 @@ class TestLatencyAndPoolOptimizations(unittest.TestCase):
                 if "/cart/confirm" in url and method == "POST":
                     stage_hits["s4_calls"] += 1
                     stage_hits["s4_sess"].add(sid)
+                    tok = (kwargs.get("data") or {}).get("recaptcha_token")
+                    if tok:
+                        stage_hits["s4_tokens_by_thread"][threading.get_ident()] = tok
                     if stage_hits["s4_calls"] >= 2:
                         return _make_resp(200, "https://www.dollyteria.com/cart/complete", "<html>注文完了</html>")
                     return _make_resp(503, url, "アクセス集中")
@@ -496,7 +499,7 @@ class TestLatencyAndPoolOptimizations(unittest.TestCase):
 
         fake_provider = MagicMock()
         fake_provider.browser_user_agent = "Mozilla/5.0"
-        fake_provider.get_token.return_value = "tok_staged_ok"
+        fake_provider.get_token.side_effect = ["tok_staged_1", "tok_staged_2", "tok_staged_3"]
 
         item = {"id": "822031", "title": "Target Item", "price": 36300, "is_in_stock": True}
         rule = {"id": "r1", "name": "PriorityRule", "priority": True, "auto_order": True}
@@ -508,7 +511,10 @@ class TestLatencyAndPoolOptimizations(unittest.TestCase):
         self.assertEqual(stage_hits["s2_sess"], {"SESS_2"}, "阶段2 全部接力路必须克隆并使用胜出者的 SESS_2")
         self.assertEqual(stage_hits["s3_sess"], {"SESS_2"}, "阶段3 全部接力路必须使用 SESS_2")
         self.assertEqual(stage_hits["s4_sess"], {"SESS_2"}, "阶段4 全部接力路必须使用 SESS_2")
-        fake_provider.get_token.assert_called_once()
+        self.assertGreaterEqual(fake_provider.get_token.call_count, 1)
+        self.assertLessEqual(fake_provider.get_token.call_count, 3)
+        s4_toks = list(stage_hits["s4_tokens_by_thread"].values())
+        self.assertEqual(len(s4_toks), len(set(s4_toks)), "阶段4 不同并发路绝不可重复使用同一枚令牌")
         monitor.notifier.dispatch_order_success.assert_called_once()
         # 非胜出备用 Worker 的原始 Session Cookie 绝不能被污染
         self.assertEqual(workers[0].session.cookies.get("PHPSESSID"), "SESS_1")
@@ -854,7 +860,7 @@ class TestLatencyAndPoolOptimizations(unittest.TestCase):
                 self.assertTrue(res["is_sold_out"], f"Stage {soldout_stage} 售罄必须返回 is_sold_out=True: {res}")
 
     def test_16_staged_race_stage4_recaptcha_rejected_resigns_and_succeeds(self):
-        """验证阶段4 遇 reCAPTCHA 拦截时熔断当波并发，标记失败并重签新令牌后第2波并发下单成功"""
+        """验证阶段4 路#1 遭遇 reCAPTCHA 拦截时不熔断持有独立预签令牌的兄弟路#2，同波零等待直接接力下单成功"""
         import requests
 
         ao = AutoOrderHook(username="u@example.com", password="pwd", dry_run=False, payment_method="store_pickup", retry_delay=0.01, max_retries=20)
@@ -903,7 +909,8 @@ class TestLatencyAndPoolOptimizations(unittest.TestCase):
              patch.object(requests.Session, "request", autospec=True, side_effect=fake_req):
             res = ao.execute_staged_race_checkout("822031", "Target", race_threads=2, payment_method="store_pickup")
 
-        self.assertTrue(res["success"], f"重签令牌后第2波应下单成功: {res}")
+        self.assertTrue(res["success"], f"路#2 携带独立预签令牌同波零等待接力应直接下单成功: {res}")
+        self.assertEqual(fake_provider.get_token.call_count, 2)
         self.assertIn("tok_wave1_bad", tokens_seen)
         self.assertIn("tok_wave2_good", tokens_seen)
         fake_provider.mark_token_outcome.assert_any_call("tok_wave1_bad", success=False)
@@ -958,6 +965,130 @@ class TestLatencyAndPoolOptimizations(unittest.TestCase):
 
         self.assertTrue(res["success"])
         self.assertEqual(customer_called["n"], 0, "已预热且有缓存时阶段2 应跳过 GET /cart/customer")
+
+    def test_18_staged_race_stage4_all_lanes_rejected_triggers_wave2_resign(self):
+        """验证第1波全部独立令牌均遭 reCAPTCHA 拦截时，完整标记释放并触发第2波换签重冲成功"""
+        import requests
+
+        ao = AutoOrderHook(username="u@example.com", password="pwd", dry_run=False, payment_method="store_pickup", retry_delay=0.01, max_retries=20)
+        for idx in range(2):
+            w = AutoOrderHook(username="u@example.com", password="pwd", dry_run=False, payment_method="store_pickup", retry_delay=0.01, max_retries=20)
+            w.is_logged_in = True
+            w.session.cookies.set("PHPSESSID", f"W2_{idx}", domain="www.dollyteria.com", path="/")
+            ao._standby_workers.append(w)
+
+        shipping_html = """
+        <html><body>
+            <form action="https://www.dollyteria.com/cart/shipping" method="post">
+                <select name="delivery[1][shipping_list]"><option value="99999999" selected>自宅</option></select>
+                <select name="delivery[1][shipping_method]"><option value="1" selected>佐川急便</option></select>
+                <input type="radio" name="pay_procedure" id="pay8" value="8" /><label for="pay8">店頭支払</label>
+            </form>
+        </body></html>
+        """
+        confirm_html = "<html><body><h1>ご購入内容の最終確認</h1><form action='https://www.dollyteria.com/cart/confirm'><input type='checkbox' name='policy_agree' /></form></body></html>"
+        tokens_seen = []
+
+        def fake_post(sess, url, data=None, **kwargs):
+            if "/product/822031" in url:
+                return _make_resp(200, "https://www.dollyteria.com/cart", "<html>カートの中身 822031 レジに進む</html>")
+            return _make_resp(200, url, "")
+
+        def fake_req(sess, method, url, **kwargs):
+            if "/cart/customer" in url:
+                return _make_resp(200, "https://www.dollyteria.com/cart/shipping", shipping_html)
+            if "/cart/shipping" in url:
+                return _make_resp(200, "https://www.dollyteria.com/cart/confirm", confirm_html)
+            if "/cart/confirm" in url and method == "POST":
+                tok = (kwargs.get("data") or {}).get("recaptcha_token")
+                tokens_seen.append(tok)
+                if tok in ("tok_w1_a", "tok_w1_b"):
+                    return _make_resp(200, "https://www.dollyteria.com/cart/confirm", "<div class='error_status'>reCAPTCHAの検証に失敗しました</div>")
+                return _make_resp(200, "https://www.dollyteria.com/cart/complete", "<html>注文完了</html>")
+            return _make_resp(200, url, "")
+
+        fake_provider = MagicMock()
+        fake_provider.browser_user_agent = "Mozilla/5.0"
+        fake_provider.get_token.side_effect = ["tok_w1_a", "tok_w1_b", "tok_w2_a", "tok_w2_b"]
+
+        with patch.object(RecaptchaTokenProvider, "get_instance", return_value=fake_provider), \
+             patch.object(requests.Session, "post", autospec=True, side_effect=fake_post), \
+             patch.object(requests.Session, "request", autospec=True, side_effect=fake_req):
+            res = ao.execute_staged_race_checkout("822031", "Target", race_threads=2, payment_method="store_pickup")
+
+        self.assertTrue(res["success"], f"第1波全被拒后第2波换签应下单成功: {res}")
+        self.assertIn("tok_w1_a", tokens_seen)
+        self.assertIn("tok_w1_b", tokens_seen)
+        self.assertTrue(any(t in tokens_seen for t in ("tok_w2_a", "tok_w2_b")))
+        fake_provider.mark_token_outcome.assert_any_call("tok_w1_a", success=False)
+        fake_provider.mark_token_outcome.assert_any_call("tok_w1_b", success=False)
+        fake_provider.release_tokens.assert_any_call(["tok_w1_a"])
+        fake_provider.release_tokens.assert_any_call(["tok_w1_b"])
+        winning_w2 = [t for t in tokens_seen if t in ("tok_w2_a", "tok_w2_b")][0]
+        fake_provider.mark_token_outcome.assert_any_call(winning_w2, success=True)
+
+    def test_19_staged_race_stage4_lane1_fires_without_waiting_for_slow_lane2_token(self):
+        """验证先签先发特性：第1枚令牌就绪后路#1 立即提交，绝不阻塞等待慢速的第2枚令牌签发完成"""
+        import requests
+
+        ao = AutoOrderHook(username="u@example.com", password="pwd", dry_run=False, payment_method="store_pickup", retry_delay=0.01, max_retries=20)
+        for idx in range(2):
+            w = AutoOrderHook(username="u@example.com", password="pwd", dry_run=False, payment_method="store_pickup", retry_delay=0.01, max_retries=20)
+            w.is_logged_in = True
+            w.session.cookies.set("PHPSESSID", f"FAST_{idx}", domain="www.dollyteria.com", path="/")
+            ao._standby_workers.append(w)
+
+        shipping_html = """
+        <html><body>
+            <form action="https://www.dollyteria.com/cart/shipping" method="post">
+                <select name="delivery[1][shipping_list]"><option value="99999999" selected>自宅</option></select>
+                <select name="delivery[1][shipping_method]"><option value="1" selected>佐川急便</option></select>
+                <input type="radio" name="pay_procedure" id="pay8" value="8" /><label for="pay8">店頭支払</label>
+            </form>
+        </body></html>
+        """
+        confirm_html = "<html><body><h1>ご購入内容の最終確認</h1><form action='https://www.dollyteria.com/cart/confirm'><input type='checkbox' name='policy_agree' /></form></body></html>"
+
+        def fake_post(sess, url, data=None, **kwargs):
+            if "/product/822031" in url:
+                return _make_resp(200, "https://www.dollyteria.com/cart", "<html>カートの中身 822031 レジに進む</html>")
+            return _make_resp(200, url, "")
+
+        def fake_req(sess, method, url, **kwargs):
+            if "/cart/customer" in url:
+                return _make_resp(200, "https://www.dollyteria.com/cart/shipping", shipping_html)
+            if "/cart/shipping" in url:
+                return _make_resp(200, "https://www.dollyteria.com/cart/confirm", confirm_html)
+            if "/cart/confirm" in url and method == "POST":
+                return _make_resp(200, "https://www.dollyteria.com/cart/complete", "<html>注文完了</html>")
+            return _make_resp(200, url, "")
+
+        call_seq = {"n": 0}
+        seq_lock = threading.Lock()
+
+        def slow_second_token(**kwargs):
+            with seq_lock:
+                call_seq["n"] += 1
+                cur = call_seq["n"]
+            if cur == 1:
+                return "tok_fast_1"
+            time.sleep(0.5)
+            return "tok_slow_2"
+
+        fake_provider = MagicMock()
+        fake_provider.browser_user_agent = "Mozilla/5.0"
+        fake_provider.get_token.side_effect = slow_second_token
+
+        t_start = time.time()
+        with patch.object(RecaptchaTokenProvider, "get_instance", return_value=fake_provider), \
+             patch.object(requests.Session, "post", autospec=True, side_effect=fake_post), \
+             patch.object(requests.Session, "request", autospec=True, side_effect=fake_req):
+            res = ao.execute_staged_race_checkout("822031", "Target", race_threads=2, payment_method="store_pickup")
+        elapsed = time.time() - t_start
+
+        self.assertTrue(res["success"])
+        self.assertLess(elapsed, 0.35, f"路#1 应携带第1枚令牌即刻发车成交，不应等待慢速第2枚令牌 (耗时 {elapsed:.2f}s)")
+        fake_provider.mark_token_outcome.assert_any_call("tok_fast_1", success=True)
 
 
 if __name__ == "__main__":

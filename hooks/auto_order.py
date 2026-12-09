@@ -3758,17 +3758,17 @@ class AutoOrderHook:
         workers: List['AutoOrderHook'],
         task_fn: Callable[[int, 'AutoOrderHook', threading.Event], Dict],
         stagger_sec: float = 0.08,
+        terminal_statuses: Tuple[str, ...] = ("ok", "sold_out", "recaptcha_rejected"),
     ) -> Tuple[Optional[Dict], List[Optional[Dict]]]:
         """
         通用阶段并发接力调度器：
         - 所有线程并发（微错峰）冲击当前阶段；
-        - 任一路返回 ok / sold_out / recaptcha_rejected 时立即触发 stage_stop_event 熔断同阶段其余路；
+        - 当任一路返回属于 terminal_statuses 的状态时立即触发 stage_stop_event 熔断同阶段其余路；
         - 严格等待全部在途线程退出后按优先级合并结果：ok > sold_out > recaptcha_rejected > need_stage2 > failed > aborted。
         """
         stage_stop_event = threading.Event()
         results: List[Optional[Dict]] = [None] * len(workers)
         lock = threading.Lock()
-        terminal_statuses = ("ok", "sold_out", "recaptcha_rejected")
         priority_order = ("ok", "sold_out", "recaptcha_rejected", "need_stage2", "failed", "aborted")
 
         def _runner(idx: int, w: 'AutoOrderHook'):
@@ -3822,7 +3822,7 @@ class AutoOrderHook:
         阶段1: m 路独立账号会话并发加购 -> 任一路入车立即熔断其余路并克隆会话
         阶段2: m 路并发冲刺 /cart/customer 拿支付表单（已预热会话+缓存可直接跳过）
         阶段3: m 路并发提交 POST /cart/shipping 冲刺 /cart/confirm
-        阶段4: m 路并发提交最终「購入する」冲刺 /cart/complete（仅预取 1 枚高分令牌，遇拦截自动整批换签）
+        阶段4: m 路专属令牌流水线预签与独立令牌并发提交「購入する」（先签先发，单路被拒不熔断兄弟路，整波被拒再换波重签）
         """
         m = max(2, int(race_threads))
         item_id = str(item_id).strip()
@@ -3833,8 +3833,10 @@ class AutoOrderHook:
             f"启动分阶段接力竞速 ({m} 路, 指定支付: 【{target_name}】, 模式: 真实下单)"
         ]
 
-        token_box = {"token": "", "issued_at": 0.0}
+        used_tokens_lock = threading.Lock()
         used_tokens: List[str] = []
+        active_token_threads: List[threading.Thread] = []
+        active_cancel_events: List[threading.Event] = []
         entered_final_stage = False
         final_success = False
         winner_worker: Optional['AutoOrderHook'] = None
@@ -3842,21 +3844,73 @@ class AutoOrderHook:
 
         AutoOrderHook._begin_active_checkout(item_id=item_id, is_priority=is_priority)
 
-        def _prefetch_recaptcha():
-            try:
-                tok = RecaptchaTokenProvider.get_instance().get_token(
-                    sitekey=DEFAULT_RECAPTCHA_SITEKEY,
-                    action="submit",
-                )
-                if tok:
-                    token_box["token"] = tok
-                    token_box["issued_at"] = time.time()
+        def _record_used_token(tok: str):
+            if not tok:
+                return
+            with used_tokens_lock:
+                if tok not in used_tokens:
                     used_tokens.append(tok)
-            except Exception as e:
-                logger.warning(f"[Auto-Order][接力竞速] 并行预取 reCAPTCHA 令牌异常: {e}")
 
-        token_thread = threading.Thread(target=_prefetch_recaptcha, name=f"RelayRecaptcha_{item_id}", daemon=True)
-        token_thread.start()
+        def _start_token_stream(
+            count: int,
+            sitekey: str,
+            force_fresh: bool = False,
+            thread_name: str = "",
+        ) -> Tuple[List[Dict], threading.Event, threading.Thread]:
+            slots: List[Dict] = [
+                {"ready": threading.Event(), "token": "", "issued_at": 0.0}
+                for _ in range(count)
+            ]
+            cancel_ev = threading.Event()
+            prov = RecaptchaTokenProvider.get_instance()
+
+            def _worker():
+                try:
+                    for s_idx in range(count):
+                        if cancel_ev.is_set():
+                            break
+                        try:
+                            if force_fresh:
+                                tok = prov.get_token(
+                                    sitekey=sitekey,
+                                    action="submit",
+                                    force_fresh=True,
+                                )
+                            else:
+                                tok = prov.get_token(
+                                    sitekey=sitekey,
+                                    action="submit",
+                                )
+                            if tok:
+                                _record_used_token(tok)
+                                if cancel_ev.is_set():
+                                    break
+                                slots[s_idx]["token"] = tok
+                                slots[s_idx]["issued_at"] = time.time()
+                        except Exception as e:
+                            logger.warning(f"[Auto-Order][接力竞速] 流水线预签第 {s_idx + 1}/{count} 枚 reCAPTCHA 令牌异常: {e}")
+                        finally:
+                            slots[s_idx]["ready"].set()
+                finally:
+                    for slot_item in slots:
+                        slot_item["ready"].set()
+
+            t = threading.Thread(
+                target=_worker,
+                name=thread_name or f"RelayRecaptcha_{item_id}",
+                daemon=True,
+            )
+            active_cancel_events.append(cancel_ev)
+            active_token_threads.append(t)
+            t.start()
+            return slots, cancel_ev, t
+
+        prefetch_slots, prefetch_cancel_ev, _ = _start_token_stream(
+            m,
+            DEFAULT_RECAPTCHA_SITEKEY,
+            force_fresh=False,
+            thread_name=f"RelayRecaptcha_{item_id}",
+        )
 
         def _inspect_shipping_resp(r_ship: Optional[requests.Response], lane_num: int, w: 'AutoOrderHook') -> Dict:
             if not r_ship:
@@ -4185,27 +4239,7 @@ class AutoOrderHook:
             m_sitekey = re.search(r"recaptcha/api\.js\?render=([0-9A-Za-z_-]+)", confirm_html)
             page_sitekey = m_sitekey.group(1) if m_sitekey else DEFAULT_RECAPTCHA_SITEKEY
 
-            token_thread.join(timeout=12.0)
-            recaptcha_token = token_box.get("token", "")
-            token_issued_at = token_box.get("issued_at", 0.0)
-            token_too_old = bool(recaptcha_token and token_issued_at > 0 and (time.time() - token_issued_at) > 12.0)
-            if not recaptcha_token or page_sitekey != DEFAULT_RECAPTCHA_SITEKEY or token_too_old:
-                if token_too_old and recaptcha_token:
-                    logger.info("[Auto-Order][接力竞速] 预取令牌已超 12s，正在实时换签新令牌...")
-                    RecaptchaTokenProvider.get_instance().release_tokens([recaptcha_token])
-                recaptcha_token = RecaptchaTokenProvider.get_instance().get_token(
-                    sitekey=page_sitekey,
-                    action="submit",
-                    force_fresh=True,
-                )
-                if recaptcha_token:
-                    used_tokens.append(recaptcha_token)
-
-            if recaptcha_token:
-                final_data["recaptcha_token"] = recaptcha_token
-                steps_log.append("Google reCAPTCHA v3 验证: 令牌已自动签发并注入 (recaptcha_token)")
-            else:
-                steps_log.append("Google reCAPTCHA v3 验证: 警告 (未能签发令牌，尝试直接提交)")
+            steps_log.append(f"Google reCAPTCHA v3 验证: 已启用 {m} 路专属令牌流水线预签与零等待接力")
 
             soldout_kws = [
                 "在庫が不足", "在庫数が0", "在庫数が 0", "在庫がありません",
@@ -4213,21 +4247,63 @@ class AutoOrderHook:
                 "購入はできません", "ご購入いただけません",
             ]
             max_recaptcha_resigns = min(16, max(8, self.standby_workers_count * 2))
-            max_recaptcha_attempts = max_recaptcha_resigns + 1
+            max_recaptcha_waves = max(3, min(8, (max_recaptcha_resigns + m - 1) // m + 1))
             provider = RecaptchaTokenProvider.get_instance()
             last_s4_best: Optional[Dict] = None
 
             logger.warning(f"🚨 [Auto-Order 接力竞速真实下单] 正在 {m} 路并发提交最终「購入する」订单确认...")
 
-            for submit_attempt in range(max_recaptcha_attempts):
-                if recaptcha_token:
-                    final_data["recaptcha_token"] = recaptcha_token
+            for submit_attempt in range(max_recaptcha_waves):
+                if submit_attempt == 0 and page_sitekey == DEFAULT_RECAPTCHA_SITEKEY:
+                    wave_slots, wave_cancel_ev = prefetch_slots, prefetch_cancel_ev
+                else:
+                    if submit_attempt == 0:
+                        prefetch_cancel_ev.set()
+                    wave_slots, wave_cancel_ev, _ = _start_token_stream(
+                        m,
+                        page_sitekey,
+                        force_fresh=True,
+                        thread_name=f"RelayRecaptcha_{item_id}_W{submit_attempt + 1}",
+                    )
 
-                def _stage4_task(idx: int, w: 'AutoOrderHook', stop_ev: threading.Event) -> Dict:
+                def _stage4_task(idx: int, w: 'AutoOrderHook', stop_ev: threading.Event, slots_ref=wave_slots, wave_no=submit_attempt + 1) -> Dict:
+                    slot_info = slots_ref[idx]
+                    deadline = time.time() + 12.0
+                    while not slot_info["ready"].is_set():
+                        if stop_ev.is_set():
+                            return {"status": "aborted", "lane": idx + 1, "worker": w}
+                        rem = deadline - time.time()
+                        if rem <= 0:
+                            break
+                        slot_info["ready"].wait(timeout=min(0.02, rem))
+                    if stop_ev.is_set():
+                        return {"status": "aborted", "lane": idx + 1, "worker": w}
+
+                    lane_token = slot_info["token"]
+                    issued_at = slot_info["issued_at"]
+                    if lane_token and issued_at > 0 and (time.time() - issued_at) > 12.0:
+                        logger.info(f"{w._log_prefix()} 预取令牌已超 12s，正在实时换签新令牌...")
+                        provider.release_tokens([lane_token])
+                        lane_token = ""
+                    if not lane_token and not stop_ev.is_set():
+                        lane_token = provider.get_token(
+                            sitekey=page_sitekey,
+                            action="submit",
+                            force_fresh=True,
+                        )
+                        if lane_token:
+                            _record_used_token(lane_token)
+                    if stop_ev.is_set():
+                        return {"status": "aborted", "lane": idx + 1, "worker": w}
+
+                    lane_payload = dict(final_data)
+                    if lane_token:
+                        lane_payload["recaptcha_token"] = lane_token
+
                     resp_complete = w._safe_request(
                         "POST",
                         confirm_action_url,
-                        data=dict(final_data),
+                        data=lane_payload,
                         abort_event=stop_ev,
                         timeout=(2.5, 5.5),
                         allow_redirects=True,
@@ -4235,28 +4311,43 @@ class AutoOrderHook:
                     if not resp_complete:
                         if stop_ev.is_set():
                             return {"status": "aborted", "lane": idx + 1, "worker": w}
-                        return {"status": "failed", "lane": idx + 1, "worker": w, "message": "最终下单提交遭遇网络超时或官网 503 持续繁忙"}
+                        return {"status": "failed", "lane": idx + 1, "worker": w, "message": "最终下单提交遭遇网络超时或官网 503 持续繁忙", "token": lane_token}
                     try:
                         c_txt = resp_complete.content.decode("utf-8")
                     except UnicodeDecodeError:
                         c_txt = resp_complete.content.decode("euc-jp", "ignore")
 
                     if "注文完了" in c_txt or "/cart/complete" in (resp_complete.url or ""):
-                        return {"status": "ok", "lane": idx + 1, "worker": w, "resp": resp_complete, "text": c_txt}
+                        return {"status": "ok", "lane": idx + 1, "worker": w, "resp": resp_complete, "text": c_txt, "token": lane_token}
                     is_item_err_redir = bool(resp_complete.url and "item_err=1" in resp_complete.url)
                     if any(k in c_txt for k in soldout_kws) or is_item_err_redir:
-                        return {"status": "sold_out", "lane": idx + 1, "worker": w, "resp": resp_complete, "text": c_txt}
+                        return {"status": "sold_out", "lane": idx + 1, "worker": w, "resp": resp_complete, "text": c_txt, "token": lane_token}
                     if "reCAPTCHAの検証に失敗しました" in c_txt:
-                        return {"status": "recaptcha_rejected", "lane": idx + 1, "worker": w, "resp": resp_complete, "text": c_txt}
-                    return {"status": "failed", "lane": idx + 1, "worker": w, "resp": resp_complete, "text": c_txt}
+                        if lane_token:
+                            provider.mark_token_outcome(lane_token, success=False)
+                            provider.release_tokens([lane_token])
+                        logger.warning(
+                            f"{w._log_prefix()} 第 {wave_no} 波提交遭遇 reCAPTCHA 校验拦截 (长度: {len(lane_token)})，"
+                            f"已标记该路令牌失效并退出本路，保持其余独立令牌兄弟路继续冲刺..."
+                        )
+                        return {"status": "recaptcha_rejected", "lane": idx + 1, "worker": w, "resp": resp_complete, "text": c_txt, "token": lane_token}
+                    return {"status": "failed", "lane": idx + 1, "worker": w, "resp": resp_complete, "text": c_txt, "token": lane_token}
 
-                s4_best, _ = self._run_stage_race("Stage4-FinalSubmit", checkout_workers, _stage4_task, stagger_sec=0.06)
+                s4_best, _ = self._run_stage_race(
+                    "Stage4-FinalSubmit",
+                    checkout_workers,
+                    _stage4_task,
+                    stagger_sec=0.06,
+                    terminal_statuses=("ok", "sold_out"),
+                )
+                wave_cancel_ev.set()
                 last_s4_best = s4_best
                 s4_status = s4_best.get("status") if s4_best else "failed"
 
                 if s4_status == "ok":
-                    if final_data.get("recaptcha_token"):
-                        provider.mark_token_outcome(final_data["recaptcha_token"], success=True)
+                    win_tok = s4_best.get("token") or ""
+                    if win_tok:
+                        provider.mark_token_outcome(win_tok, success=True)
                     final_success = True
                     resp_complete = s4_best["resp"]
                     steps_log.append(f"阶段4-最终下单: 竞速路#{s4_best['lane']} 下单成功！")
@@ -4303,24 +4394,12 @@ class AutoOrderHook:
                     }
 
                 if s4_status == "recaptcha_rejected":
-                    cur_tok = final_data.get("recaptcha_token", "")
-                    if cur_tok:
-                        provider.mark_token_outcome(cur_tok, success=False)
-                        provider.release_tokens([cur_tok])
-                    if submit_attempt < max_recaptcha_attempts - 1:
+                    if submit_attempt < max_recaptcha_waves - 1:
                         logger.warning(
-                            f"⚠️ [Auto-Order][接力竞速] 最终提交遭遇 reCAPTCHA 校验拦截 (长度: {len(cur_tok)})，保持购物车与结算状态实时重签新令牌重试 "
-                            f"(第 {submit_attempt + 1}/{max_recaptcha_attempts - 1} 次)..."
+                            f"⚠️ [Auto-Order][接力竞速] 第 {submit_attempt + 1} 波全部可用通道均遭 reCAPTCHA 校验拦截，"
+                            f"立即开启第 {submit_attempt + 2}/{max_recaptcha_waves} 波换签重冲..."
                         )
-                        fresh_tok = provider.get_token(
-                            sitekey=page_sitekey,
-                            action="submit",
-                            force_fresh=True,
-                        )
-                        if fresh_tok:
-                            used_tokens.append(fresh_tok)
-                            recaptcha_token = fresh_tok
-                            continue
+                        continue
                     break
 
                 break
@@ -4369,14 +4448,23 @@ class AutoOrderHook:
             if entered_final_stage:
                 AutoOrderHook._end_final_checkout_stage()
             AutoOrderHook._end_active_checkout(item_id=item_id, is_priority=is_priority)
-            if token_thread.is_alive():
+            for cev in active_cancel_events:
+                cev.set()
+            alive_threads = [t for t in active_token_threads if t.is_alive()]
+            if alive_threads:
                 def _cleanup_inflight():
-                    token_thread.join(timeout=12.0)
-                    if used_tokens:
-                        RecaptchaTokenProvider.get_instance().release_tokens(list(used_tokens))
+                    for t in alive_threads:
+                        t.join(timeout=12.0)
+                    with used_tokens_lock:
+                        toks_snapshot = list(used_tokens)
+                    if toks_snapshot:
+                        RecaptchaTokenProvider.get_instance().release_tokens(toks_snapshot)
                 threading.Thread(target=_cleanup_inflight, daemon=True).start()
-            elif used_tokens:
-                RecaptchaTokenProvider.get_instance().release_tokens(list(used_tokens))
+            else:
+                with used_tokens_lock:
+                    toks_snapshot = list(used_tokens)
+                if toks_snapshot:
+                    RecaptchaTokenProvider.get_instance().release_tokens(toks_snapshot)
             if winner_worker is not None:
                 winner_worker._current_race_lane = 0
                 if not final_success and entered_final_stage:

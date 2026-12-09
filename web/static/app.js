@@ -2971,8 +2971,19 @@ async function quickBuyItem(itemId, itemTitle, itemPrice, btnEl) {
     }
 
     const aoCfg = currentConfig?.auto_order || {};
-    if (!aoCfg.username || !aoCfg.password) {
-        showToast('请先在「🛒 自动下单接口」标签页配置 Dollyteria 账号邮箱与登录密码', 'warning');
+    const envSecrets = currentConfig?._env_secrets || {};
+    const hasUser = Boolean(
+        (aoCfg.username && aoCfg.username.trim()) ||
+        (elements.aoUsername && elements.aoUsername.value.trim()) ||
+        envSecrets['auto_order.username']
+    );
+    const hasPwd = Boolean(
+        (aoCfg.password && aoCfg.password.trim()) ||
+        (elements.aoPassword && elements.aoPassword.value.trim()) ||
+        envSecrets['auto_order.password']
+    );
+    if (!hasUser || !hasPwd) {
+        showToast('请先在「🛒 自动下单接口」标签页配置 Dollyteria 账号邮箱与登录密码（或在 .env 中配置）', 'warning');
         return;
     }
 

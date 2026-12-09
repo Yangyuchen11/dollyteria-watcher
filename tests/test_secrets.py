@@ -174,3 +174,14 @@ def test_apply_strip_and_sanitize_secrets(monkeypatch):
     assert api_cfg["_env_secrets"]["auto_order.password"] is True
     assert api_cfg["_env_secrets"]["notifications.discord.webhook_url"] is True
     assert api_cfg["_env_secrets"]["notifications.line.token"] is False
+
+
+def test_quick_buy_frontend_checks_env_secrets():
+    root_dir = Path(__file__).resolve().parent.parent
+    app_js = (root_dir / "web" / "static" / "app.js").read_text(encoding="utf-8")
+    start = app_js.index("async function quickBuyItem(")
+    end = app_js.index("const isDry = qbCfg.dry_run", start)
+    snippet = app_js[start:end]
+    assert "_env_secrets" in snippet
+    assert "envSecrets['auto_order.username']" in snippet
+    assert "envSecrets['auto_order.password']" in snippet

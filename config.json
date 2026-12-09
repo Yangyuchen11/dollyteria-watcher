@@ -1,16 +1,16 @@
 {
   "auto_order": {
-    "username": "",
-    "password": "",
     "dry_run": false,
-    "enabled": true,
-    "payment_method": "store_pickup",
-    "max_workers": 8,
-    "standby_workers": 5,
-    "retry_delay_sec": 0.05,
-    "max_retries": 300,
     "dual_lane_race": true,
-    "race_threads_per_item": 3
+    "enabled": true,
+    "max_retries": 300,
+    "max_workers": 8,
+    "password": "",
+    "payment_method": "store_pickup",
+    "race_threads_per_item": 4,
+    "retry_delay_sec": 0.05,
+    "standby_workers": 6,
+    "username": ""
   },
   "notifications": {
     "desktop_enabled": true,
@@ -193,6 +193,22 @@
       "max_price": 0,
       "min_price": 70000,
       "name": "SD女の子/ミミ",
+      "priority": false,
+      "search_mode": "new_stream"
+    },
+    {
+      "auto_order": true,
+      "enabled": true,
+      "exclude_keywords": [],
+      "id": "w_1796807691656",
+      "keywords": [
+        "SD13 GIRL",
+        "Ｆ-26"
+      ],
+      "match_mode": "all",
+      "max_price": 36500,
+      "min_price": 36000,
+      "name": "SD13 GIRL/Ｆ-26",
       "priority": true,
       "search_mode": "new_stream"
     }

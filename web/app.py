@@ -472,6 +472,11 @@ def create_app(monitor: DollyteriaMonitor, scheduler: DollyteriaScheduler) -> Fl
             payment_method=payment_method,
             probe_recaptcha=probe_recaptcha,
         )
+        if getattr(ao, "_cached_shipping_params", None):
+            pool_user = (monitor.auto_order.username or "").strip()
+            if (not pool_user) or (username == pool_user):
+                monitor.auto_order.update_shared_shipping_params(ao._cached_shipping_params)
+                logger.info("⚡ [Auto-Order] 已将仿真测试解析的配送与支付表单参数同步至抢购 Worker 共享缓存，正式开抢将启用 1-step 极速直达通道！")
         try:
             order_rec = monitor.archive_db.record_order(
                 item={"id": item_id, "title": f"接口联调测试靶标 #{item_id}"},
